@@ -1,0 +1,445 @@
+import { randomBytes } from "node:crypto";
+import type { AcpClient, AcpConfigOption } from "../acp/client.js";
+import type { ContextUsage, ElicitationRequest, ElicitationResult, PermissionRequest, PromptContentBlock, SessionInfo, SessionUpdate } from "../acp/types.js";
+import { Watch } from "../acp/watch.js";
+import { canonicalPath, validateCwd, type Config } from "../config.js";
+import { redact, log } from "../logger.js";
+import { StateStore, type ChatState } from "./state-store.js";
+import { TurnTracker, type ActiveTurn, type TurnOutcome } from "./turn-tracker.js";
+import { parseQuestionForm, questionTextTarget, type PendingQuestion } from "./questions.js";
+import { UiError, UiErrorCode, documentPrompt, resolveLocale, type Locale, type CardStatus, type NoticeCode } from "../i18n.js";
+import { saveUpload, UPLOAD_FAILED } from "./uploads.js";
+export type { PendingQuestion } from "./questions.js";
+
+export interface PendingApproval {
+  token: string; request: PermissionRequest; sessionId: string; chatId: string; messageId?: number;
+  text: string; status?: CardStatus;
+}
+export type BridgeEvent =
+  | { kind: "turn-start"; chatKey: string; turn: ActiveTurn }
+  | { kind: "turn-update"; chatKey: string; turn: ActiveTurn }
+  | { kind: "turn-end"; chatKey: string; turn: ActiveTurn; outcome: TurnOutcome }
+  | { kind: "approval"; chatKey: string; approval: PendingApproval }
+  | { kind: "approval-end"; chatKey: string; approval: PendingApproval }
+  | { kind: "question"; chatKey: string; question: PendingQuestion }
+  | { kind: "question-update"; chatKey: string; question: PendingQuestion }
+  | { kind: "question-end"; chatKey: string; question: PendingQuestion }
+  | { kind: "notice"; chatKey: string; code: NoticeCode };
+interface Runtime {
+  state: ChatState; loaded: boolean; options: AcpConfigOption[]; version: number; tracker: TurnTracker;
+  contextUsage?: ContextUsage; lastTurnUsage?: unknown; availableCommands: Set<string>;
+}
+function recentUniqueSessions(sessions: SessionInfo[]): SessionInfo[] {
+  const timestamp = (s: SessionInfo) => { const n = Date.parse(s.updatedAt ?? ""); return Number.isFinite(n) ? n : 0; };
+  const sorted = [...sessions].sort((a, b) => timestamp(b) - timestamp(a));
+  const seen = new Set<string>();
+  return sorted.filter(s => { if (seen.has(s.sessionId)) return false; seen.add(s.sessionId); return true; });
+}
+function normalizedCwd(path: string | null | undefined): string | undefined {
+  if (!path) return undefined;
+  try { return canonicalPath(path); } catch { return path; } // History may reference inaccessible paths.
+}
+export class SessionManager {
+  private runtimes = new Map<string, Runtime>();
+  private queues = new Map<string, Promise<unknown>>();
+  private approvals = new Map<string, PendingApproval>();
+  private questions = new Map<string, PendingQuestion>();
+  private openingSessions = 0;
+  private earlyMetadata = new Map<string, Map<string, SessionUpdate>>();
+  private listeners = new Set<(event: BridgeEvent) => void>();
+  private unsubscribes: Array<() => void>;
+  private watch: Watch;
+  private stopping = false;
+  constructor(readonly client: AcpClient, private store: StateStore,
+    private config: Pick<Config, "defaultCwd" | "allowedCwdRoots" | "stateFile" | "cancelTimeoutMs" | "quietNoticeMs"> & Partial<Pick<Config, "locale">>) {
+    this.watch = new Watch({ cancelTimeoutMs: config.cancelTimeoutMs, quietNoticeMs: config.quietNoticeMs,
+      onTimeout: () => { void client.forceReset("cancel_timeout").catch(() => {}); },
+      onQuiet: id => { const match = this.findSession(id); if (match) this.emit({ kind: "notice", chatKey: match[0], code: "quietNotice" }); },
+    });
+    this.watch.start();
+    this.unsubscribes = [
+      client.onSessionUpdate((id, update) => {
+        const match = this.findSession(id);
+        if (!match) {
+          // session/new may send metadata before its response (and before we know its id).
+          if (this.openingSessions && ["usage_update", "available_commands_update"].includes(update.sessionUpdate) &&
+            (this.earlyMetadata.has(id) || this.earlyMetadata.size < 32)) {
+            const pending = this.earlyMetadata.get(id) ?? new Map<string, SessionUpdate>();
+            pending.set(update.sessionUpdate, update); this.earlyMetadata.set(id, pending);
+          }
+          return;
+        }
+        const [, runtime] = match;
+        this.metadata(runtime, update);
+        if (update.sessionUpdate === "config_option_update" && update.configOptions) {
+          runtime.options = update.configOptions; runtime.version++;
+        }
+        runtime.tracker.update(update);
+        this.watch.activity(id, this.busy(runtime));
+      }),
+      client.onPermissionRequest(req => this.permission(req)),
+      client.onElicitationRequest(req => this.question(req)),
+      client.onDisconnect(reason => {
+        log("backend_reset"); this.earlyMetadata.clear();
+        for (const [chatKey, r] of this.runtimes) {
+          r.loaded = false; r.options = []; r.version++; this.clearMetadata(r);
+          this.invalidateQuestions(chatKey, { code: "reset" }, false);
+          this.invalidateApprovals(chatKey, { code: "reset" }, false);
+          r.tracker.abort();
+          if (!this.stopping) this.emit({ kind: "notice", chatKey, code: reason === "authentication_required"
+            ? "authNotice" : reason === "cancel_timeout" ? "cancelTimeoutNotice" : "resetNotice" });
+        }
+      }),
+    ];
+  }
+  onEvent(handler: (event: BridgeEvent) => void): () => void { this.listeners.add(handler); return () => this.listeners.delete(handler); }
+  private emit(event: BridgeEvent): void { for (const handler of this.listeners) { try { handler(event); } catch { log("telegram_error"); } } }
+  private runtime(chatKey: string): Runtime {
+    let r = this.runtimes.get(chatKey);
+    if (!r) {
+      const state = this.store.get(chatKey) ?? { defaultCwd: this.config.defaultCwd, updatedAt: new Date().toISOString() };
+      r = { state, loaded: false, options: [], version: 0, availableCommands: new Set(), tracker: new TurnTracker((turn, start) => {
+        if (start) this.watch.track(turn.sessionId);
+        this.emit({ kind: start ? "turn-start" : "turn-update", chatKey, turn });
+      }, (turn, outcome) => {
+        this.watch.finish(turn.sessionId);
+        this.invalidateApprovals(chatKey, { code: "ended" });
+        this.invalidateQuestions(chatKey, { code: "ended" });
+        turn.pendingApprovals.clear(); turn.pendingQuestions.clear(); turn.activeTools.clear();
+        this.emit({ kind: "turn-end", chatKey, turn, outcome });
+      }) };
+      this.runtimes.set(chatKey, r);
+    }
+    return r;
+  }
+  private findSession(id: string): [string, Runtime] | undefined {
+    return [...this.runtimes].find(([, r]) => r.loaded && r.state.activeSessionId === id);
+  }
+  private busy(r: Runtime): boolean {
+    return !!(r.tracker.activeTurn?.activeTools.size || r.tracker.activeTurn?.pendingApprovals.size || r.tracker.activeTurn?.pendingQuestions.size);
+  }
+  private clearMetadata(r: Runtime): void {
+    r.contextUsage = undefined; r.lastTurnUsage = undefined; r.availableCommands = new Set();
+  }
+  private metadata(r: Runtime, update: SessionUpdate): void {
+    if (update.sessionUpdate === "usage_update") {
+      const { used, size } = update;
+      if (typeof used === "number" && Number.isFinite(used) && used >= 0 &&
+        typeof size === "number" && Number.isFinite(size) && size > 0) r.contextUsage = { used, size };
+    }
+    if (update.sessionUpdate === "available_commands_update" && Array.isArray(update.availableCommands)) {
+      r.availableCommands = new Set(update.availableCommands.flatMap(command => {
+        const name = command && typeof command === "object" ? (command as { name?: unknown }).name : undefined;
+        return typeof name === "string" && /^[A-Za-z][A-Za-z0-9_-]*$/.test(name) ? [name] : [];
+      }));
+    }
+  }
+  private control<T>(chatKey: string, action: () => Promise<T>): Promise<T> {
+    const previous = this.queues.get(chatKey) ?? Promise.resolve();
+    const job = previous.catch(() => {}).then(() => {
+      if (this.stopping) throw new UiError(UiErrorCode.Stopping);
+      return action();
+    });
+    this.queues.set(chatKey, job);
+    void job.finally(() => { if (this.queues.get(chatKey) === job) this.queues.delete(chatKey); }).catch(() => {});
+    return job;
+  }
+  private save(chatKey: string, r: Runtime): void {
+    r.state.updatedAt = new Date().toISOString(); this.store.set(chatKey, r.state);
+  }
+  private cwd(path: string): string { return validateCwd(path, this.config.allowedCwdRoots, this.config.stateFile); }
+  locale(chatKey: string): Locale {
+    return resolveLocale(undefined, this.config.locale ?? "auto", this.runtime(chatKey).state.locale);
+  }
+  setLocale(chatKey: string, locale: Locale): void {
+    const r = this.runtime(chatKey);
+    const resolved = resolveLocale(locale, this.config.locale ?? "auto");
+    if (r.state.locale === resolved) return;
+    const previous = r.state;
+    r.state = { ...previous, locale: resolved };
+    try { this.save(chatKey, r); } catch (error) { r.state = previous; throw error; }
+  }
+  snapshot(chatKey: string) {
+    const r = this.runtime(chatKey);
+    return { state: { ...r.state }, options: r.options, version: r.version, turn: r.tracker.activeTurn, loaded: r.loaded,
+      contextUsage: r.contextUsage ? { ...r.contextUsage } : undefined, lastTurnUsage: r.lastTurnUsage,
+      availableCommands: new Set(r.availableCommands) };
+  }
+  ensureSession(chatKey: string): Promise<void> { return this.control(chatKey, () => this.ensure(this.runtime(chatKey), chatKey)); }
+  private async ensure(r: Runtime, chatKey: string): Promise<void> {
+    await this.client.ensureConnected();
+    if (r.loaded) return;
+    const cwd = this.cwd(r.state.activeSessionCwd ?? r.state.defaultCwd);
+    await this.openSession(chatKey, r, cwd, r.state.activeSessionId);
+  }
+  private async openSession(chatKey: string, r: Runtime, cwd: string, sessionId?: string): Promise<void> {
+    this.clearMetadata(r); this.openingSessions++;
+    try {
+      const session = sessionId ? await this.client.resumeSession(sessionId, cwd) : await this.client.newSession(cwd);
+      await this.adopt(chatKey, r, session, cwd);
+    } finally { this.openingSessions--; if (!this.openingSessions) this.earlyMetadata.clear(); }
+  }
+  private async adopt(chatKey: string, r: Runtime, session: { sessionId: string; configOptions: AcpConfigOption[] }, cwd: string): Promise<void> {
+    r.state.activeSessionId = session.sessionId; r.state.activeSessionCwd = cwd;
+    r.options = session.configOptions; r.loaded = true; r.version++;
+    for (const update of this.earlyMetadata.get(session.sessionId)?.values() ?? []) this.metadata(r, update);
+    this.earlyMetadata.delete(session.sessionId);
+    try { await this.replay(r); this.save(chatKey, r); }
+    catch (error) { r.loaded = false; throw error; }
+  }
+  private async replay(r: Runtime): Promise<void> {
+    for (const [id, value] of [["model", r.state.preferredModel], ["thought_level", r.state.preferredEffort], ["mode", r.state.preferredMode]]) {
+      const option = r.options.find(o => o.id === id);
+      if (value && option && option.currentValue !== value && option.options.some(o => o.value === value)) {
+        r.options = await this.client.setConfigOption(r.state.activeSessionId!, id!, value); r.version++;
+      }
+    }
+  }
+  async prompt(chatKey: string, content: string | PromptContentBlock[]): Promise<void> {
+    // Queue only session acquisition + synchronous registration, never the prompt response.
+    return this.control(chatKey, async () => {
+      const r = this.runtime(chatKey);
+      await this.ensure(r, chatKey);
+      this.startPrompt(r, content);
+    });
+  }
+  private startPrompt(r: Runtime, content: string | PromptContentBlock[]): void {
+    if (r.tracker.activeTurn?.canceling) throw new UiError(UiErrorCode.Canceling);
+    const { rpcId, promise } = this.client.prompt(r.state.activeSessionId!, content);
+    const turn = r.tracker.register(r.state.activeSessionId!, rpcId);
+    this.watch.activity(r.state.activeSessionId!, this.busy(r));
+    void promise.then(result => {
+      // Do not let a late response from a reset/closed turn repopulate usage.
+      if (r.tracker.activeTurn === turn && result.usage !== undefined) r.lastTurnUsage = result.usage;
+      r.tracker.settle(rpcId, false, result.stopReason === "cancelled");
+    }, () => r.tracker.settle(rpcId, true));
+  }
+  nativeCommand(chatKey: string, text: string): Promise<boolean> {
+    return this.control(chatKey, async () => {
+      const r = this.runtime(chatKey); await this.ensure(r, chatKey);
+      const name = /^\/([A-Za-z][A-Za-z0-9_-]*)(?:\s|$)/.exec(text)?.[1];
+      if (!name || (name !== "compact" && !r.availableCommands.has(name))) return false;
+      this.startPrompt(r, text); return true;
+    });
+  }
+  document(chatKey: string, data: Buffer, name: string, mimeType: string, caption?: string): Promise<void> {
+    return this.control(chatKey, async () => {
+      if (data.byteLength > 10 * 1024 * 1024) throw new UiError(UPLOAD_FAILED);
+      const r = this.runtime(chatKey); await this.ensure(r, chatKey);
+      if (r.tracker.activeTurn?.canceling) throw new UiError(UiErrorCode.Canceling);
+      // Keep session acquisition, file placement and prompt registration in the same control transaction.
+      const path = saveUpload(this.cwd(r.state.activeSessionCwd!), name, data);
+      const mime = mimeType.replace(/[\x00-\x1f]/g, "").slice(0, 100);
+      this.startPrompt(r, documentPrompt(this.locale(chatKey), path, mime, data.byteLength, caption));
+    });
+  }
+  cancel(chatKey: string): Promise<boolean> { return this.control(chatKey, () => this.cancelRuntime(chatKey, this.runtime(chatKey))); }
+  private async cancelRuntime(chatKey: string, r: Runtime): Promise<boolean> {
+    const turn = r.tracker.activeTurn;
+    if (!turn) return false;
+    r.tracker.cancel();
+    this.watch.cancel(turn.sessionId); // Arm before attempting a potentially backpressured write.
+    this.invalidateApprovals(chatKey, { code: "cancelled" });
+    this.invalidateQuestions(chatKey, { code: "cancelled" });
+    void this.client.cancel(turn.sessionId).catch(() => { void this.client.forceReset("cancel_failed").catch(() => {}); });
+    await r.tracker.done;
+    return true;
+  }
+  newSession(chatKey: string, path?: string, force = false): Promise<void> {
+    return this.control(chatKey, async () => {
+      const r = this.runtime(chatKey);
+      if (r.tracker.activeTurn && !force) throw new UiError(UiErrorCode.TaskRunning);
+      const cwd = this.cwd(path ?? r.state.defaultCwd);
+      if (r.tracker.activeTurn) await this.cancelRuntime(chatKey, r);
+      await this.client.ensureConnected();
+      await this.closeCurrent(chatKey, r);
+      await this.openSession(chatKey, r, cwd);
+    });
+  }
+  private async closeCurrent(chatKey: string, r: Runtime): Promise<void> {
+    this.invalidateApprovals(chatKey, { code: "closed" });
+    this.invalidateQuestions(chatKey, { code: "closed" });
+    this.clearMetadata(r);
+    if (r.state.activeSessionId && r.loaded) {
+      try { await this.client.closeSession(r.state.activeSessionId); } catch { /* already closed is idempotent */ }
+    }
+    r.loaded = false; r.options = []; r.version++;
+    delete r.state.activeSessionId; delete r.state.activeSessionCwd;
+    this.save(chatKey, r);
+  }
+  resumeSession(chatKey: string, session: SessionInfo): Promise<void> {
+    return this.control(chatKey, async () => {
+      const r = this.runtime(chatKey);
+      if (r.tracker.activeTurn) throw new UiError(UiErrorCode.ResumeWhileRunning);
+      // A session must not be simultaneously owned by two chats.
+      if ([...this.runtimes].some(([key, other]) => key !== chatKey && other.state.activeSessionId === session.sessionId))
+        throw new UiError(UiErrorCode.SessionInUse);
+      const cwd = this.cwd(session.cwd ?? r.state.defaultCwd);
+      await this.client.ensureConnected(); await this.closeCurrent(chatKey, r);
+      await this.openSession(chatKey, r, cwd, session.sessionId);
+    });
+  }
+  listSessions(chatKey: string, all = false): Promise<SessionInfo[]> {
+    return this.control(chatKey, async () => {
+      const cwd = this.runtime(chatKey).state.defaultCwd;
+      const sessions = await this.client.listSessions(cwd);
+      const unique = recentUniqueSessions(sessions);
+      const currentCwd = normalizedCwd(cwd);
+      const local = unique.filter(s => normalizedCwd(s.cwd) === currentCwd);
+      return (all || !local.length ? unique : local).slice(0, 8);
+    });
+  }
+  async resolveSession(chatKey: string, query: string, cached: SessionInfo[] = []): Promise<SessionInfo> {
+    if (/^[1-8]$/.test(query)) {
+      const selected = cached[Number(query) - 1];
+      if (selected) return selected;
+      throw new UiError(UiErrorCode.SessionsRequired);
+    }
+    const all = recentUniqueSessions(await this.control(chatKey, () => this.client.listSessions(this.runtime(chatKey).state.defaultCwd)));
+    const exact = all.find(s => s.sessionId === query);
+    if (exact) return exact;
+    const matches = query ? all.filter(s => s.sessionId.startsWith(query)) : [];
+    if (matches.length !== 1) throw new UiError(UiErrorCode.SessionNotUnique);
+    return matches[0]!;
+  }
+  setConfig(chatKey: string, id: string, value: string): Promise<void> {
+    return this.control(chatKey, async () => {
+      const r = this.runtime(chatKey); await this.ensure(r, chatKey);
+      const option = r.options.find(o => o.id === id);
+      if (!option || !option.options.some(o => o.value === value)) throw new UiError(UiErrorCode.UnsupportedOption);
+      r.options = await this.client.setConfigOption(r.state.activeSessionId!, id, value); r.version++;
+      if (id === "model") r.state.preferredModel = value;
+      else if (id === "thought_level") r.state.preferredEffort = value;
+      else if (id === "mode") r.state.preferredMode = value;
+      this.save(chatKey, r);
+    });
+  }
+  setCwd(chatKey: string, path: string): Promise<void> {
+    return this.control(chatKey, async () => { const r = this.runtime(chatKey); r.state.defaultCwd = this.cwd(path); this.save(chatKey, r); });
+  }
+  private question(req: ElicitationRequest): void {
+    const match = this.findSession(req.sessionId);
+    const form = req.mode === "form" ? parseQuestionForm(req.requestedSchema) : undefined;
+    if (!match || !match[1].tracker.activeTurn || match[1].tracker.activeTurn.canceling || !form) {
+      void this.client.respondElicitation(req.rpcId, { action: "decline" }).catch(() => {}); return;
+    }
+    if ([...this.questions.values()].some(q => q.request.rpcId === req.rpcId)) return;
+    const [chatKey, r] = match;
+    let token: string;
+    do { token = randomBytes(4).toString("hex"); } while (this.questions.has(token));
+    const question: PendingQuestion = { token, chatId: chatKey, sessionId: req.sessionId, request: req, form,
+      text: redact(req.message).slice(0, 2400), selected: new Set(), seenCallbacks: new Set() };
+    this.questions.set(token, question); r.tracker.activeTurn!.pendingQuestions.add(token);
+    this.watch.setBusy(req.sessionId, true);
+    this.emit({ kind: "question", chatKey, question });
+  }
+  async answerQuestion(chatKey: string, token: string, action: string, callbackId?: string): Promise<"submitted" | "updated" | "expired" | "invalid"> {
+    const q = this.questions.get(token);
+    if (!q || q.chatId !== chatKey) return "expired";
+    if (callbackId && q.seenCallbacks.has(callbackId)) return "updated";
+    if (action === "cancel") {
+      await this.completeQuestion(q, { action: "cancel" }, { code: "questionCancelled" }); return "submitted";
+    }
+    const form = q.form;
+    if (form.kind === "multiple") {
+      const toggle = /^t:(\d{1,2})$/.exec(action);
+      if (toggle) {
+        const index = Number(toggle[1]);
+        if (!form.options[index]) return "invalid";
+        if (callbackId) {
+          if (q.seenCallbacks.size >= 1000) return "invalid";
+          q.seenCallbacks.add(callbackId);
+        }
+        if (q.selected.has(index)) q.selected.delete(index); else q.selected.add(index);
+        this.emit({ kind: "question-update", chatKey, question: q }); return "updated";
+      }
+      if (action === "submit" && q.selected.size >= form.minItems && q.selected.size <= form.maxItems) {
+        const values = [...q.selected].sort((a, b) => a - b).map(index => form.options[index]!.value);
+        await this.completeQuestion(q, { action: "accept", content: { [form.field]: values } }, { code: "submitted" });
+        return "submitted";
+      }
+    }
+    if (form.kind === "single" && /^\d{1,2}$/.test(action)) {
+      const option = form.options[Number(action)];
+      if (option) {
+        await this.completeQuestion(q, { action: "accept", content: { [form.field]: option.value } }, { code: "selected", value: redact(option.label).slice(0, 100) });
+        return "submitted";
+      }
+    }
+    return "invalid";
+  }
+  async answerQuestionText(chatKey: string, text: string): Promise<boolean> {
+    const q = [...this.questions.values()].find(q => q.chatId === chatKey && questionTextTarget(q.form));
+    if (!q) return false;
+    const target = questionTextTarget(q.form)!;
+    const length = [...text].length;
+    if (length < target.minLength || length > target.maxLength) {
+      this.emit({ kind: "notice", chatKey, code: "answerLength" }); return true;
+    }
+    await this.completeQuestion(q, { action: "accept", content: { [target.field]: text } }, { code: "textSubmitted" });
+    return true;
+  }
+  private async completeQuestion(q: PendingQuestion, result: ElicitationResult, status: CardStatus): Promise<void> {
+    this.questions.delete(q.token); // Consume before any await: single choice/submit/cancel are idempotent.
+    const r = this.runtime(q.chatId);
+    r.tracker.activeTurn?.pendingQuestions.delete(q.token);
+    q.status = status;
+    this.watch.setBusy(q.sessionId, this.busy(r));
+    this.emit({ kind: "question-end", chatKey: q.chatId, question: q });
+    await this.client.respondElicitation(q.request.rpcId, result);
+  }
+  private invalidateQuestions(chatKey: string, status: CardStatus, respond = true): void {
+    for (const [token, q] of this.questions) {
+      if (q.chatId !== chatKey) continue;
+      this.questions.delete(token); this.runtime(chatKey).tracker.activeTurn?.pendingQuestions.delete(token);
+      q.status = status;
+      if (respond) void this.client.respondElicitation(q.request.rpcId, { action: "cancel" }).catch(() => {});
+      this.emit({ kind: "question-end", chatKey, question: q });
+    }
+  }
+  private permission(req: PermissionRequest): void {
+    const match = this.findSession(req.sessionId);
+    if (!match || !match[1].tracker.activeTurn || match[1].tracker.activeTurn.canceling || !req.options.length) {
+      void this.client.respondPermission(req.rpcId, { outcome: "cancelled" }).catch(() => {}); return;
+    }
+    const [chatKey, r] = match;
+    let token: string;
+    do { token = randomBytes(4).toString("hex"); } while (this.approvals.has(token));
+    // Only show selected, useful fields. Unknown/nested values may contain credentials.
+    const input = req.toolCall.rawInput;
+    const summary = input && typeof input === "object" ? Object.entries(input)
+      .filter(([key, value]) => ["command", "commandline", "cmd", "path", "file_path", "filepath", "cwd", "url"].includes(key.toLowerCase()) && typeof value === "string")
+      .map(([key, value]) => key + ": " + redact(String(value))).join("\n") : "";
+    const approval: PendingApproval = { token, request: req, sessionId: req.sessionId, chatId: chatKey,
+      text: (redact(req.toolCall.title ?? req.toolCall.kind ?? "") + "\n" + summary).slice(0, 500) };
+    this.approvals.set(token, approval); r.tracker.activeTurn!.pendingApprovals.add(token);
+    this.watch.setBusy(req.sessionId, true);
+    this.emit({ kind: "approval", chatKey, approval });
+  }
+  async approve(chatKey: string, token: string, index: number): Promise<boolean> {
+    const approval = this.approvals.get(token);
+    const option = approval?.request.options[index];
+    if (!approval || approval.chatId !== chatKey || !Number.isInteger(index) || !option) return false;
+    this.approvals.delete(token); // Delete before first await: duplicate callbacks cannot reenter.
+    this.runtime(chatKey).tracker.activeTurn?.pendingApprovals.delete(token);
+    approval.status = { code: "selected", value: redact(option.name).slice(0, 100) };
+    this.emit({ kind: "approval-end", chatKey, approval });
+    const r = this.runtime(chatKey); this.watch.setBusy(approval.sessionId, this.busy(r));
+    await this.client.respondPermission(approval.request.rpcId, { outcome: "selected", optionId: option.optionId });
+    return true;
+  }
+  private invalidateApprovals(chatKey: string, status: CardStatus, respond = true): void {
+    for (const [token, approval] of this.approvals) {
+      if (approval.chatId !== chatKey) continue;
+      this.approvals.delete(token); this.runtime(chatKey).tracker.activeTurn?.pendingApprovals.delete(token);
+      approval.status = status;
+      if (respond) void this.client.respondPermission(approval.request.rpcId, { outcome: "cancelled" }).catch(() => {});
+      this.emit({ kind: "approval-end", chatKey, approval });
+    }
+  }
+  async dispose(): Promise<void> {
+    this.stopping = true; this.watch.dispose();
+    await this.client.dispose();
+    for (const unsubscribe of this.unsubscribes) unsubscribe();
+  }
+}

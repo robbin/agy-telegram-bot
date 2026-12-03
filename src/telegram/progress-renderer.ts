@@ -1,0 +1,77 @@
+import { log, redact } from "../logger.js";
+import { turnText, type ActiveTurn, type TurnOutcome } from "../bridge/turn-tracker.js";
+import { sendFormatted, splitText, telegramError, telegramRetry } from "./formatter.js";
+import { t, type Locale } from "../i18n.js";
+export interface ProgressPort {
+  send(text: string, parseMode?: "HTML"): Promise<number>;
+  edit(messageId: number, text: string, parseMode?: "HTML"): Promise<void>;
+}
+export class ProgressRenderer {
+  private messageId?: number;
+  private previous = "";
+  private timer?: ReturnType<typeof setInterval>;
+  private work: Promise<void> = Promise.resolve();
+  private flushing = false;
+  private ended = false;
+  constructor(private port: ProgressPort, private turn: ActiveTurn, intervalMs = 1500, private language: Locale | (() => Locale) = "en") {
+    this.work = this.render(t(this.locale(), "processing"), false).catch(() => { log("telegram_error"); });
+    this.timer = setInterval(() => this.flush(), intervalMs);
+    this.timer.unref();
+  }
+  private locale(): Locale { return typeof this.language === "function" ? this.language() : this.language; }
+  update(turn: ActiveTurn): void { this.turn = turn; }
+  flush(): void {
+    if (this.ended || this.flushing) return;
+    this.flushing = true;
+    this.work = this.work.then(async () => {
+      const turn = this.turn, locale = this.locale();
+      const tools = [...turn.activeTools.values()].slice(-3).map(tool => t(locale, "toolProgress", {
+        title: redact(tool.title, locale).slice(0, 100) || t(locale, "tool"),
+        status: t(locale, tool.status === "pending" ? "toolPending" : "toolRunning"),
+      }));
+      const status = turn.canceling ? t(locale, "cancellingProgress") : turn.pendingQuestions.size ? t(locale, "waitingQuestion") :
+        turn.pendingApprovals.size ? t(locale, "waitingApproval") : tools.length ? tools.join("\n") : t(locale, turn.thoughtChars ? "thinking" : "processing");
+      const steer = turn.steerCount ? t(locale, "steerProgress", { count: turn.steerCount }) : "";
+      // Partial Markdown is deliberately rendered as plain text.
+      await this.render(status + steer + "\n\n" + turnText(turn).slice(-3200), false);
+    }).catch(() => { log("telegram_error"); }).finally(() => { this.flushing = false; });
+  }
+  private async render(text: string, formatted: boolean): Promise<void> {
+    if (text === this.previous && this.messageId !== undefined) return;
+    const send = async (body: string, mode?: "HTML") => {
+      if (this.messageId === undefined) this.messageId = await this.port.send(body, mode);
+      else {
+        try { await this.port.edit(this.messageId, body, mode); }
+        catch (error) {
+          const e = telegramError(error);
+          if (e.error_code === 400 && /message is not modified/i.test(e.description ?? "")) return;
+          if (e.error_code === 400 && /message to edit not found|message can't be edited/i.test(e.description ?? "")) {
+            this.messageId = await this.port.send(body, mode); return;
+          }
+          throw error;
+        }
+      }
+    };
+    if (formatted) await sendFormatted(text, send);
+    else await telegramRetry(() => send(text));
+    this.previous = text;
+  }
+  finish(turn: ActiveTurn, outcome: TurnOutcome): Promise<void> {
+    if (this.ended) return this.work;
+    this.ended = true; this.turn = turn;
+    if (this.timer) clearInterval(this.timer);
+    this.work = this.work.then(async () => {
+      const text = turnText(turn);
+      const locale = this.locale(), status = t(locale, outcome);
+      const result = outcome === "completed" ? text || status : status + (text ? "\n\n" + text : "");
+      const chunks = splitText(result);
+      if (chunks.length === 1 && chunks[0]!.length <= 3800) await this.render(chunks[0]!, true);
+      else {
+        await this.render(t(locale, "progressSummary", { status, seconds: Math.max(0, Math.round((Date.now() - turn.startedAt) / 1000)), chunks: chunks.length }), false);
+        for (const chunk of chunks) await sendFormatted(chunk, (body, mode) => this.port.send(body, mode));
+      }
+    }).catch(() => { log("telegram_error"); });
+    return this.work;
+  }
+  async dispose(): Promise<void> { this.ended = true; if (this.timer) clearInterval(this.timer); await this.work; }
+}

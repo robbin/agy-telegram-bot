@@ -1,0 +1,42 @@
+import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import type { TestContext } from "node:test";
+import { StdioTransport } from "../src/acp/transport.js";
+import { RpcAcpClient } from "../src/acp/client.js";
+import { StateStore } from "../src/bridge/state-store.js";
+import { SessionManager, type BridgeEvent } from "../src/bridge/session-manager.js";
+import type { JsonRpcMessage } from "../src/acp/types.js";
+export const fixture = fileURLToPath(new URL("./fixture-acp.mjs", import.meta.url));
+export const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+export async function until(predicate: () => unknown, timeout = 4000): Promise<void> {
+  const deadline = Date.now() + timeout;
+  while (!predicate()) { if (Date.now() > deadline) throw new Error("test wait timed out"); await sleep(5); }
+}
+export function temp(t: TestContext): string {
+  const path = mkdtempSync(resolve("tests", ".tmp-"));
+  t.after(() => rmSync(path, { recursive: true, force: true }));
+  return path;
+}
+export function setup(t: TestContext, options: { cancelTimeoutMs?: number; quietNoticeMs?: number; mode?: string } = {}) {
+  const root = mkdtempSync(resolve("tests", ".tmp-")), cwd = resolve(root, "work"), other = resolve(cwd, "other"), stateFile = resolve(root, "state", "state.json");
+  mkdirSync(other, { recursive: true });
+  const sent: JsonRpcMessage[] = [], received: JsonRpcMessage[] = [], events: BridgeEvent[] = [];
+  let launches = 0;
+  const transports: StdioTransport[] = [];
+  const client = new RpcAcpClient(() => {
+    launches++;
+    const transport = new StdioTransport({ binary: process.execPath, args: [fixture, options.mode ?? "normal"], cwd });
+    transports.push(transport);
+    const send = transport.send.bind(transport);
+    transport.send = frame => { sent.push(frame); return send(frame); };
+    transport.onMessage(frame => received.push(frame));
+    return transport;
+  }, 2000);
+  const store = new StateStore(stateFile);
+  const config = { defaultCwd: cwd, stateFile, allowedCwdRoots: [root], cancelTimeoutMs: options.cancelTimeoutMs ?? 5000, quietNoticeMs: options.quietNoticeMs ?? 0 };
+  const manager = new SessionManager(client, store, config);
+  manager.onEvent(event => events.push(event));
+  t.after(async () => { try { await manager.dispose(); } finally { rmSync(root, { recursive: true, force: true }); } });
+  return { root, cwd, other, stateFile, config, store, client, manager, sent, received, events, transports, launches: () => launches };
+}

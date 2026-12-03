@@ -1,0 +1,68 @@
+import type { TestContext } from "node:test";
+import type { Bot } from "grammy";
+import type { Update } from "grammy/types";
+import { createTelegramBot, type BotServices } from "../src/telegram/bot.js";
+import type { TelegramFile } from "../src/telegram/attachments.js";
+import type { SessionUpdate } from "../src/acp/types.js";
+import { setup, until } from "./helpers.js";
+
+import type { LocalePreference } from "../src/i18n.js";
+
+export const TEST_TOKEN = "42:offline-test-only";
+const botInfo: Bot["botInfo"] = { id: 42, is_bot: true, first_name: "fixture", username: "fixture_bot", can_join_groups: false,
+  can_read_all_group_messages: false, supports_inline_queries: false, can_connect_to_business: false, has_main_web_app: false,
+  has_topics_enabled: false, allows_users_to_create_topics: false, supports_guest_queries: false,
+  needs_inline_query_location: false, has_topic_sidebar: false, can_manage_bots: false, supports_join_request_queries: false };
+export function mockTelegram(t: TestContext, services: BotServices = {}, mode = "phase2", options: { locale?: LocalePreference; languageCode?: string; allowedIds?: number[] } = {}) {
+  const h = setup(t, { mode });
+  const ui = createTelegramBot({ token: TEST_TOKEN, allowedIds: new Set(options.allowedIds ?? [1]), agyBinary: "offline-agy", locale: options.locale }, h.manager,
+    () => ({ version: "1.5.22", pid: h.client.pid, connected: h.client.connected }), {
+      fetch: async () => { throw new Error("offline test: fetch not mocked"); },
+      queryUsage: async () => { throw new Error("offline test: usage not mocked"); }, ...services,
+    });
+  const calls: Array<{ method: string; payload: Record<string, unknown> }> = [];
+  const files = new Map<string, TelegramFile>();
+  let next = 100, updateId = 1;
+  let languageCode: string | undefined = options.languageCode ?? "zh";
+  ui.bot.botInfo = botInfo;
+  ui.bot.api.config.use(async (_prev, method, payload) => {
+    const record = payload as unknown as Record<string, unknown>;
+    // Copy mutable inline keyboards so assertions see what was actually sent.
+    calls.push({ method, payload: structuredClone(record) });
+    let result: unknown = true;
+    if (method === "sendMessage") result = { message_id: next++, date: 0, chat: { id: 1, type: "private" }, text: record.text };
+    if (method === "getFile") {
+      result = files.get(String(record.file_id));
+      if (!result) throw new Error("https://api.telegram.org/file/bot" + TEST_TOKEN + "/private");
+    }
+    return { ok: true, result } as Awaited<ReturnType<typeof _prev>>;
+  });
+  t.after(() => ui.dispose());
+  const media = (body: Record<string, unknown>, user = 1, type = "private") => ui.bot.handleUpdate({
+    update_id: updateId++, message: { message_id: updateId, date: 0, chat: { id: user, type },
+      from: { id: user, is_bot: false, first_name: "test", language_code: languageCode }, ...body },
+  } as Update);
+  const message = (text: string, user = 1, type = "private") => media({ text,
+    entities: text.startsWith("/") ? [{ type: "bot_command", offset: 0, length: text.split(" ")[0]!.length }] : [],
+  }, user, type);
+  const callback = (data: string, messageId: number, user = 1, callbackId?: string) => ui.bot.handleUpdate({
+    update_id: updateId++, callback_query: { id: callbackId ?? String(updateId), chat_instance: "test",
+      from: { id: user, is_bot: false, first_name: "test", language_code: languageCode }, data,
+      message: { message_id: messageId, date: 0, chat: { id: user, type: "private" }, text: "menu" } },
+  } as Update);
+  return { ...h, ui, calls, files, setLanguage: (value?: string) => { languageCode = value; }, media, message, callback, lastId: () => next - 1 };
+}
+let requestId = 0;
+export async function emitUpdate(h: ReturnType<typeof setup>, update: SessionUpdate): Promise<void> {
+  const id = "update-" + (++requestId), sessionId = h.manager.snapshot("1").state.activeSessionId!;
+  await h.transports.at(-1)!.send({ jsonrpc: "2.0", id, method: "test/update", params: { sessionId, update } });
+  await until(() => h.received.some(frame => frame.id === id));
+}
+export async function elicit(h: ReturnType<typeof setup>, params: Record<string, unknown> = {}): Promise<string> {
+  const id = "request-" + (++requestId), rpcId = "question-injected-" + requestId;
+  await h.transports.at(-1)!.send({ jsonrpc: "2.0", id, method: "test/elicitation", params: {
+    sessionId: h.manager.snapshot("1").state.activeSessionId ?? "none", rpcId, ...params,
+  } });
+  await until(() => h.received.some(frame => frame.id === id));
+  return rpcId;
+}

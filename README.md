@@ -1,0 +1,155 @@
+# AGY Telegram Bot
+
+English | [简体中文](./README.zh-CN.md)
+
+A lightweight mobile client for Google Antigravity, powered by Telegram.
+
+Google Antigravity does not have an official mobile app. `agy-telegram-bot` bridges Telegram private chats to the official Antigravity CLI (`agy acp`) running on your always-on computer—so you can message your own bot from your phone or any device and use your Antigravity / Gemini subscription remotely.
+
+No public server, no reverse proxy, no extra API keys, and no unofficial protocols.
+
+## How It Works
+
+```text
+Telegram (Phone / Desktop)  <-- long polling -->  agy-telegram-bot (Local)  <-- stdio ACP -->  Official agy CLI
+```
+
+- Runs on any always-on macOS or Linux machine where `agy` is installed and signed in.
+- Connects outbound to Telegram via long polling—nothing needs to be exposed to the public internet.
+- Talks strictly to the unmodified official `agy acp` (and `agy -p /usage`) interface; it never reads Google OAuth credentials or private Antigravity databases.
+
+## Features
+
+- Use your existing subscription on mobile: reuses your local `agy` sign-in and Antigravity / Gemini plan quota with no extra API keys.
+- Real-time mobile chat experience: throttled live progress updates, automatic 4096-character splitting with fenced code-block repair, in-flight steering (send another message while a task is running), and `/cancel`.
+- Full session & model control: `/new`, `/sessions`, `/resume`, live `/model`, `/effort`, and `/mode` inline buttons with persisted preferences across sessions, `/status` with context window usage, `/compact`, native slash-command passthrough, and `/usage` quota lookup.
+- Interactive approvals & forms: inline buttons for tool permission requests (`Allow` / `Deny`) and agent elicitation forms (single-select, multi-select, and free text).
+- Images & files: send photos or image documents directly as image blocks, or upload files up to 10MB safely into the active workspace for the agent to read.
+- Automatic bilingual UI: switches between English and Chinese automatically based on each Telegram user's `language_code` (including native Telegram command menus), with optional override via `BOT_LOCALE`.
+- Private by default: strict private-chat and Telegram user ID allowlist, isolated bridge state file (`0600`), and redacted diagnostics.
+
+## Requirements
+
+- An always-on macOS or Linux computer
+- Node.js >= 24 and pnpm (via Corepack)
+- Official Google Antigravity CLI (`agy >= 1.5.15`), already signed in on that machine (`agy --version` to verify)
+- A Telegram bot token from `@BotFather`
+- Your numeric Telegram user ID (for example via `@userinfobot`)
+
+## Quick Start
+
+1. Clone the repository and install dependencies:
+
+```sh
+git clone https://github.com/robbin/agy-telegram-bot.git
+cd agy-telegram-bot
+pnpm install --frozen-lockfile
+```
+
+2. Create your `.env` file and restrict permissions:
+
+```sh
+cp .env.example .env
+chmod 600 .env
+```
+
+Edit `.env` and fill in the two required fields:
+
+```env
+TELEGRAM_BOT_TOKEN=123456:replace-with-your-bot-token
+TELEGRAM_ALLOWED_USER_IDS=123456789
+```
+
+3. Build and start:
+
+```sh
+pnpm build
+pnpm start
+```
+
+4. Open Telegram, find your bot in a private chat, and send `/help` or `/status`.
+
+For local development without building first, use `pnpm dev`.
+
+## Commands
+
+| Command | Arguments | Description |
+| --- | --- | --- |
+| `/new` | `[force] [path]` | Start a clean session inheriting your preferred model, effort, and mode; `force` cancels a running task first |
+| `/model` | `[keyword]` | Switch model via live `configOptions` buttons or unique keyword match |
+| `/effort` | `[level]` | Adjust thinking effort when supported by the current model |
+| `/mode` | `[mode]` | Switch execution mode (`default`, `accept-edits`, `auto`, `plan`) |
+| `/sessions` | `[all]` | List up to 8 recent sessions with one-tap resume buttons |
+| `/resume` | `<number or ID>` | Resume a session by list index or full/prefix session ID |
+| `/cancel` | | Cancel the currently running task |
+| `/cwd` | `[path]` | View or change the default working directory for future `/new` sessions |
+| `/status` | | View CLI version, ACP status, active session, model/effort/mode, task state, and context usage |
+| `/compact` | `[instructions]` | Pass `/compact` to the active session to compact context |
+| `/usage` | | Query Antigravity plan quota windows via `agy -p /usage --output-format json` |
+| `/help` | | Show command help and usage tips |
+
+Additional notes:
+
+- Sending plain text while a task is running steers the active turn.
+- Other slash commands advertised by the active session via `available_commands_update` are passed through automatically.
+- Photos and `PNG`/`JPEG`/`WebP`/`GIF` documents up to 10MB are sent as image blocks; other files up to 10MB are saved with `0600` permissions under `<activeSessionCwd>/.telegram-uploads/` and referenced in the prompt.
+
+## Configuration
+
+All environment variables are documented in [`.env.example`](./.env.example):
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `TELEGRAM_BOT_TOKEN` | *(required)* | Bot token from `@BotFather` |
+| `TELEGRAM_ALLOWED_USER_IDS` | *(required)* | Comma-separated numeric Telegram user IDs allowed to use the bot |
+| `BOT_LOCALE` | `auto` | `auto` follows Telegram `language_code` (`zh*` -> Chinese, others -> English); set `en` or `zh` to force a language |
+| `DEFAULT_CWD` | `~/.agy-telegram-bot` | Default agent workspace directory (auto-created with `0700`) |
+| `ALLOWED_CWD_ROOTS` | *(empty)* | Comma-separated allowed root directories; empty defaults to your home directory |
+| `STATE_FILE` | `~/.config/agy-telegram-bot/state.json` | Persisted chat state (session ID, preferences, locale), kept isolated from any workspace |
+| `AGY_BINARY` | `agy` | Path to the official `agy` binary (use an absolute path under `launchd` / `systemd`) |
+| `AGY_PROCESS_PER_SESSION` | `true` | Passes `--process-per-session` to `agy acp` |
+| `CANCEL_TIMEOUT_MS` | `5000` | Fallback timeout before forcibly resetting a wedged backend after `/cancel` |
+| `STARTUP_TIMEOUT_MS` | `90000` | Timeout for `initialize` and control RPC calls |
+| `QUIET_NOTICE_MS` | `0` | Optional observational notice (in ms) when no progress arrives during idle thinking; `0` disables it and never auto-cancels |
+
+## Keep It Running
+
+### macOS (`launchd`)
+
+A generic template is provided at [`scripts/com.example.agy-telegram-bot.plist.example`](./scripts/com.example.agy-telegram-bot.plist.example).
+
+1. Copy the template to `~/Library/LaunchAgents/com.example.agy-telegram-bot.plist`.
+2. Replace `/path/to/node` with a persistent Node.js >= 24 path (do not use an ephemeral shell-manager symlink), replace `/path/to/agy-telegram-bot` and `YOUR_USER`, and set `AGY_BINARY` to the absolute path of `agy` in `.env`.
+3. Validate and load it:
+
+```sh
+plutil -lint ~/Library/LaunchAgents/com.example.agy-telegram-bot.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.example.agy-telegram-bot.plist
+```
+
+Tip for macOS users: running the bot via a local desktop session or `launchd` avoids SSH session Keychain locking issues during `agy` authentication.
+
+### Linux (`systemd`)
+
+Create a user service unit under `~/.config/systemd/user/agy-telegram-bot.service` pointing `ExecStart` to your Node >= 24 binary with `--env-file=/path/to/agy-telegram-bot/.env /path/to/agy-telegram-bot/dist/index.js`, set `AGY_BINARY` to the absolute path of `agy` in `.env`, then enable it with `systemctl --user enable --now agy-telegram-bot`.
+
+## Security & Scope
+
+- Private chats only: group chats and non-allowlisted users are silently ignored.
+- No OS sandbox: the underlying `agy` agent runs with your local OS user permissions. State-file isolation prevents accidental self-modification of bridge state, not arbitrary host access—review tool permission prompts carefully before clicking Allow.
+- No login forwarding: authentication must be completed directly in your host terminal via `agy` or `agy acp --login`. Login URLs, tokens, and raw `stderr` are never forwarded to Telegram or printed to logs.
+- Out of scope: group/forum topics, audio/video transcription, URL/numeric/multi-field elicitation forms, and automatic stall-recovery replays.
+
+## Development & Testing
+
+```sh
+pnpm typecheck
+pnpm build
+pnpm test
+```
+
+All tests run offline against the local mock ACP fixture (`tests/fixture-acp.mjs`) with zero external network calls and zero account quota usage.
+
+## License
+
+[MIT](./LICENSE)

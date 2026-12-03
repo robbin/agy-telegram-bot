@@ -1,0 +1,299 @@
+import { Bot, InlineKeyboard, type Context } from "grammy";
+import { basename } from "node:path";
+import type { Config } from "../config.js";
+import type { SessionInfo } from "../acp/types.js";
+import type { SessionManager, PendingApproval, PendingQuestion, BridgeEvent } from "../bridge/session-manager.js";
+import { log, redact } from "../logger.js";
+import { ProgressRenderer } from "./progress-renderer.js";
+import { telegramRetry, splitText, formatContextUsage } from "./formatter.js";
+import { queryUsage, formatUsageResult, type UsageResult } from "../acp/usage.js";
+import { AttachmentError, downloadAttachment, imagePrompt, IMAGE_MIME_TYPES, type AttachmentSource } from "./attachments.js";
+import { commands, help, t, resolveLocale, UiError, formatUiError, formatCardStatus, type MessageKey } from "../i18n.js";
+
+export function isAuthorized(chat: { type: string } | undefined, from: { id: number } | undefined, allowedIds: Set<number>): boolean {
+  return chat?.type === "private" && !!from && allowedIds.has(from.id);
+}
+export const COMMANDS = commands("en");
+interface Menu {
+  messageId: number; expires: number; version: number; sessionId?: string;
+  choices: Map<string, { id: string; value: string }>;
+}
+interface SessionMenu { messageId: number; expires: number; sessions: SessionInfo[]; version: number }
+const MENU_TTL = 10 * 60 * 1000;
+export interface BotServices { fetch?: typeof globalThis.fetch; queryUsage?: typeof queryUsage }
+export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> & Partial<Pick<Config, "agyBinary" | "locale">>, manager: SessionManager,
+  backend: () => { version: string; pid?: number; connected: boolean }, services: BotServices = {}) {
+  const bot = new Bot(config.token);
+  const menus = new Map<string, Menu>();
+  const sessionMenus = new Map<string, SessionMenu>();
+  const renderers = new Map<string, ProgressRenderer>();
+  const questionJobs = new Map<string, Promise<void>>();
+  const questionViews = new WeakMap<PendingQuestion, string>();
+  const usageAbort = new AbortController();
+  let usageJob: Promise<UsageResult> | undefined;
+  const deliveries = new Set<Promise<unknown>>();
+  const deliver = (job: Promise<unknown>) => {
+    deliveries.add(job);
+    void job.catch(() => { log("telegram_error"); }).finally(() => deliveries.delete(job));
+  };
+  const send = async (chatKey: string, text: string, keyboard?: InlineKeyboard) => telegramRetry(() =>
+    bot.api.sendMessage(chatKey, text, { reply_markup: keyboard }));
+  const updateApproval = async (approval: PendingApproval) => {
+    if (!approval.messageId) return;
+    await telegramRetry(() => bot.api.editMessageText(approval.chatId, approval.messageId!,
+      (redact(approval.text, manager.locale(approval.chatId)).trim() || tr(approval.chatId, "approvalFallback")) + "\n\n" + formatCardStatus(approval.status, "approval", manager.locale(approval.chatId)), { reply_markup: { inline_keyboard: [] } }));
+  };
+  const questionView = (q: PendingQuestion) => {
+    const qt = (key: MessageKey) => tr(q.chatId, key);
+    const keyboard = new InlineKeyboard(q.status ? [] : [[]]);
+    let hint = "";
+    if (!q.status) {
+      if (q.form.kind !== "text") {
+        const multiple = q.form.kind === "multiple";
+        q.form.options.forEach((option, index) => keyboard.text(
+          (multiple ? (q.selected.has(index) ? "✅ " : "⬜ ") : "") + (redact(option.label, manager.locale(q.chatId)).slice(0, 100) || qt("emptyValue")),
+          "q:" + q.token + ":" + (multiple ? "t:" : "") + index).row());
+        if (multiple) keyboard.text(qt("submit"), "q:" + q.token + ":submit").row();
+        else if (q.form.kind === "single" && q.form.other) hint = qt("otherHint");
+      } else hint = qt("textHint");
+      if (q.form.kind === "multiple") hint = qt("multipleHint");
+      keyboard.text(qt("cancel"), "q:" + q.token + ":cancel");
+    }
+    return { text: (redact(q.text, manager.locale(q.chatId)) || qt("questionFallback")) + (q.status ? "\n\n" + formatCardStatus(q.status, "question", manager.locale(q.chatId)) : hint), keyboard };
+  };
+  const refreshQuestion = (q: PendingQuestion) => {
+    const previous = questionJobs.get(q.token) ?? Promise.resolve();
+    const job = previous.then(async () => {
+      const view = questionView(q), signature = JSON.stringify(view);
+      if (q.messageId === undefined) {
+        if (q.status) return;
+        q.messageId = (await send(q.chatId, view.text, view.keyboard)).message_id;
+        questionViews.set(q, signature);
+        // A queued update/end event follows this job if state changed during sendMessage.
+      } else if (questionViews.get(q) !== signature) {
+        await telegramRetry(() => bot.api.editMessageText(q.chatId, q.messageId!, view.text, { reply_markup: view.keyboard }));
+        questionViews.set(q, signature);
+      }
+    }).catch(() => { log("telegram_error"); });
+    questionJobs.set(q.token, job); deliver(job);
+    void job.finally(() => { if (questionJobs.get(q.token) === job) questionJobs.delete(q.token); });
+  };
+  const event = (e: BridgeEvent) => {
+    if (e.kind === "notice") { deliver(send(e.chatKey, tr(e.chatKey, e.code))); return; }
+    if (e.kind === "approval") {
+      deliver((async () => {
+        const a = e.approval;
+        if (a.status) return;
+        const keyboard = new InlineKeyboard();
+        a.request.options.forEach((option, index) => keyboard.text(redact(option.name, manager.locale(e.chatKey)).slice(0, 100), "p:" + a.token + ":" + index).row());
+        const message = await send(e.chatKey, redact(a.text, manager.locale(e.chatKey)).trim() || tr(e.chatKey, "approvalFallback"), keyboard);
+        a.messageId = message.message_id;
+        // Cancellation can happen while Telegram sendMessage is in flight.
+        if (a.status) await updateApproval(a);
+      })()); return;
+    }
+    if (e.kind === "approval-end") { deliver(updateApproval(e.approval)); return; }
+    if (e.kind === "question" || e.kind === "question-update" || e.kind === "question-end") { refreshQuestion(e.question); return; }
+    const id = e.turn.turnId;
+    if (e.kind === "turn-start") {
+      renderers.set(id, new ProgressRenderer({
+        send: async (text, mode) => (await bot.api.sendMessage(e.chatKey, text, { parse_mode: mode })).message_id,
+        edit: async (messageId, text, mode) => { await bot.api.editMessageText(e.chatKey, messageId, text, { parse_mode: mode }); },
+      }, e.turn, 1500, () => manager.locale(e.chatKey)));
+    } else if (e.kind === "turn-update") renderers.get(id)?.update(e.turn);
+    else {
+      const renderer = renderers.get(id);
+      if (renderer) deliver(renderer.finish(e.turn, e.outcome).finally(() => renderers.delete(id)));
+    }
+  };
+  const unsubscribe = manager.onEvent(event);
+  bot.use(async (ctx, next) => {
+    if (!isAuthorized(ctx.chat, ctx.from, config.allowedIds)) { log("unauthorized_blocked"); return; }
+    // Remember language even for authorized updates without a matching business handler.
+    await safe(async () => {
+      manager.setLocale(key(ctx), resolveLocale(ctx.from?.language_code, config.locale ?? "auto", manager.locale(key(ctx))));
+      await next();
+    })(ctx);
+  });
+  const key = (ctx: Context) => String(ctx.chat!.id);
+  const tr = (chatKey: string, name: MessageKey, values?: Record<string, string | number>) => t(manager.locale(chatKey), name, values);
+  const ct = (ctx: Context, name: MessageKey, values?: Record<string, string | number>) => tr(key(ctx), name, values);
+  const reply = async (ctx: Context, text: string, keyboard?: InlineKeyboard) => {
+    let id = 0;
+    const chunks = splitText(text);
+    for (let index = 0; index < chunks.length; index++)
+      id = (await send(key(ctx), chunks[index]!, index === chunks.length - 1 ? keyboard : undefined)).message_id;
+    return id;
+  };
+  const safe = (handler: (ctx: Context) => Promise<unknown>) => async (ctx: Context) => {
+    try { await handler(ctx); }
+    catch (error) {
+      log("telegram_error");
+      // Error messages are never trusted, including ones that resemble former Chinese UI prefixes.
+      const locale = resolveLocale(ctx.from?.language_code, config.locale ?? "auto", manager.locale(key(ctx)));
+      const message = error instanceof UiError || error instanceof AttachmentError
+        ? formatUiError(error.code, locale) : t(locale, "genericError");
+      try { await reply(ctx, message); } catch { log("telegram_error"); }
+    }
+  };
+  const argument = (ctx: Context) => typeof ctx.match === "string" ? ctx.match.trim() : "";
+  const summary = (chatKey: string) => {
+    const s = manager.snapshot(chatKey);
+    const st = (name: MessageKey) => tr(chatKey, name);
+    const missing = st(s.loaded ? "unsupportedModel" : "notLoaded");
+    return tr(chatKey, "summary", { session: s.state.activeSessionId?.slice(0, 8) ?? st("none"),
+      cwd: s.state.activeSessionCwd ?? st("notCreated"), defaultCwd: s.state.defaultCwd,
+      options: ["model", "thought_level", "mode"].map(id =>
+        id + st("separator") + (s.options.find(o => o.id === id)?.currentValue ?? missing)).join("\n") });
+  };
+  bot.command("help", safe(ctx => reply(ctx, help(manager.locale(key(ctx))))));
+  bot.command("compact", safe(async ctx => {
+    const arg = argument(ctx);
+    await manager.prompt(key(ctx), "/compact" + (arg ? " " + arg : ""));
+  }));
+  bot.command("usage", safe(async ctx => {
+    // Coalesce simultaneous queries rather than spawning unbounded one-off CLIs.
+    const job = usageJob ??= (services.queryUsage ?? queryUsage)(config.agyBinary ?? "agy", { signal: usageAbort.signal });
+    try { await reply(ctx, formatUsageResult(await job, manager.locale(key(ctx)))); } finally { if (usageJob === job) usageJob = undefined; }
+  }));
+  bot.command("new", safe(async ctx => {
+    let arg = argument(ctx); const force = /^force(?:\s|$)/.test(arg);
+    if (force) arg = arg.replace(/^force\s*/, "");
+    await manager.newSession(key(ctx), arg || undefined, force);
+    await reply(ctx, ct(ctx, "newSession") + "\n" + summary(key(ctx)));
+  }));
+  bot.command("cancel", safe(async ctx => {
+    if (!await manager.cancel(key(ctx))) await reply(ctx, ct(ctx, "noTask"));
+  }));
+  bot.command("cwd", safe(async ctx => {
+    const arg = argument(ctx);
+    if (arg) { await manager.setCwd(key(ctx), arg); await reply(ctx, ct(ctx, "cwdUpdated")); }
+    else { const s = manager.snapshot(key(ctx)).state; await reply(ctx, ct(ctx, "cwdView", { cwd: s.activeSessionCwd ?? ct(ctx, "notCreated"), defaultCwd: s.defaultCwd })); }
+  }));
+  bot.command("status", safe(async ctx => {
+    const b = backend(), snapshot = manager.snapshot(key(ctx)), t = snapshot.turn;
+    await reply(ctx, ct(ctx, "status", { version: b.version, connection: ct(ctx, b.connected ? "connected" : "disconnected"),
+      pid: b.pid ?? ct(ctx, "none"), summary: summary(key(ctx)),
+      task: t ? ct(ctx, "taskDetails", { state: ct(ctx, t.canceling ? "canceling" : "running"),
+        seconds: Math.max(0, Math.round((Date.now() - t.startedAt) / 1000)), steer: t.steerCount }) : ct(ctx, "idle"),
+      approvals: t?.pendingApprovals.size ?? 0, questions: t?.pendingQuestions.size ?? 0,
+      context: formatContextUsage(snapshot.contextUsage, manager.locale(key(ctx))) }));
+  }));
+  for (const [command, id, prefix] of [["model", "model", "m"], ["effort", "thought_level", "e"], ["mode", "mode", "md"]] as const) {
+    bot.command(command, safe(async ctx => {
+      const chatKey = key(ctx); await manager.ensureSession(chatKey);
+      const s = manager.snapshot(chatKey), option = s.options.find(o => o.id === id);
+      if (!option) { await reply(ctx, ct(ctx, id === "thought_level" ? "effortUnsupported" : "configUnsupported")); return; }
+      const arg = argument(ctx).toLowerCase();
+      const matches = option.options.filter(o => command === "model" ? o.value.toLowerCase().includes(arg) || o.name.toLowerCase().includes(arg) : o.value.toLowerCase() === arg);
+      if (arg && matches.length === 1) {
+        await manager.setConfig(chatKey, id, matches[0]!.value);
+        await reply(ctx, ct(ctx, "configSet", { id, value: matches[0]!.value, next: manager.snapshot(chatKey).turn ? ct(ctx, "nextTurn") : "" })); return;
+      }
+      const keyboard = new InlineKeyboard(), choices = new Map<string, { id: string; value: string }>();
+      option.options.forEach((o, index) => {
+        const data = prefix + ":" + (command === "model" ? index : o.value);
+        if (Buffer.byteLength(data) > 64) return;
+        choices.set(data, { id, value: o.value }); keyboard.text(redact(o.name, manager.locale(chatKey)).slice(0, 100), data).row();
+      });
+      const messageId = await reply(ctx, (arg ? ct(ctx, "noMatch") : "") + ct(ctx, "configCurrent", { id, value: option.currentValue }), keyboard);
+      menus.set(chatKey, { messageId, expires: Date.now() + MENU_TTL, version: s.version, sessionId: s.state.activeSessionId, choices });
+    }));
+  }
+  bot.command("sessions", safe(async ctx => {
+    const chatKey = key(ctx), sessions = await manager.listSessions(chatKey, argument(ctx) === "all");
+    if (!sessions.length) { sessionMenus.delete(chatKey); await reply(ctx, ct(ctx, "noSessions")); return; }
+    const keyboard = new InlineKeyboard();
+    const text = sessions.map((s, index) => {
+      keyboard.text(ct(ctx, "resumeButton", { number: index + 1 }), "r:" + index).row();
+      return (index + 1) + ". " + redact(s.title ?? s.sessionId, manager.locale(chatKey)).slice(0, 120) + " [" + basename(s.cwd ?? ct(ctx, "unknownCwd")) + "]\n" + s.sessionId.slice(0, 8) + " · " + (s.updatedAt ?? ct(ctx, "unknownTime"));
+    }).join("\n\n");
+    const messageId = await reply(ctx, text, keyboard);
+    sessionMenus.set(chatKey, { messageId, expires: Date.now() + MENU_TTL, sessions, version: manager.snapshot(chatKey).version });
+  }));
+  bot.command("resume", safe(async ctx => {
+    const chatKey = key(ctx), cached = sessionMenus.get(chatKey);
+    const session = await manager.resolveSession(chatKey, argument(ctx), cached && cached.expires > Date.now() ? cached.sessions : []);
+    await manager.resumeSession(chatKey, session); await reply(ctx, ct(ctx, "resumed") + "\n" + summary(chatKey));
+  }));
+  bot.on("callback_query:data", safe(async ctx => {
+    const data = ctx.callbackQuery!.data!, chatKey = key(ctx);
+    const ack = (text: string) => telegramRetry(() => ctx.answerCallbackQuery({ text }));
+    const question = /^q:([a-f0-9]{8}):(cancel|submit|t:\d{1,2}|\d{1,2})$/.exec(data);
+    if (question) {
+      const result = await manager.answerQuestion(chatKey, question[1]!, question[2]!, ctx.callbackQuery!.id);
+      await ack(result === "expired" ? ct(ctx, "questionExpired") : result === "invalid" ? ct(ctx, "questionInvalid") :
+        result === "updated" ? ct(ctx, "selectionUpdated") : ct(ctx, "submitted")); return;
+    }
+    const permission = /^p:([a-f0-9]{8}):(\d{1,3})$/.exec(data);
+    if (permission) {
+      const ok = await manager.approve(chatKey, permission[1]!, Number(permission[2]));
+      await ack(ok ? ct(ctx, "approvalSubmitted") : ct(ctx, "approvalExpired")); return;
+    }
+    const messageId = ctx.callbackQuery!.message?.message_id, s = manager.snapshot(chatKey);
+    if (/^r:\d+$/.test(data)) {
+      const menu = sessionMenus.get(chatKey), session = menu?.sessions[Number(data.slice(2))];
+      if (!menu || !session || menu.messageId !== messageId || menu.expires <= Date.now() || menu.version !== s.version) { await ack(ct(ctx, "sessionsExpired")); return; }
+      if (s.turn) { await ack(ct(ctx, "cancelFirst")); return; }
+      sessionMenus.delete(chatKey); await ack(ct(ctx, "resuming"));
+      await manager.resumeSession(chatKey, session); await reply(ctx, ct(ctx, "resumed") + "\n" + summary(chatKey)); return;
+    }
+    const menu = menus.get(chatKey), choice = menu?.choices.get(data);
+    if (!menu || !choice || menu.messageId !== messageId || menu.expires <= Date.now() || menu.version !== s.version || menu.sessionId !== s.state.activeSessionId) {
+      await ack(ct(ctx, "menuExpired")); return;
+    }
+    menus.delete(chatKey); await ack(ct(ctx, "setting"));
+    await manager.setConfig(chatKey, choice.id, choice.value);
+    await reply(ctx, ct(ctx, "configSet", { id: choice.id, value: choice.value, next: manager.snapshot(chatKey).turn ? ct(ctx, "nextTurn") : "" }));
+  }));
+  bot.on("message:text", safe(async ctx => {
+    const text = ctx.message!.text!;
+    if (text.startsWith("/")) {
+      const command = /^\/([A-Za-z][A-Za-z0-9_-]*)(?:@([A-Za-z0-9_]+))?(?=\s|$)/.exec(text);
+      if (command?.[2] && command[2].toLowerCase() !== bot.botInfo.username?.toLowerCase()) return;
+      const native = command ? "/" + command[1] + text.slice(command[0].length) : text;
+      if (!await manager.nativeCommand(key(ctx), native)) await reply(ctx, ct(ctx, "unknownCommand"));
+      return;
+    }
+    if (!await manager.answerQuestionText(key(ctx), text)) await manager.prompt(key(ctx), text);
+  }));
+  const attachment = async (ctx: Context, source: AttachmentSource) => {
+    const data = await downloadAttachment(config.token, source, {
+      // grammy exposes legacy AbortSignal typings; Node 24 provides the same abort-listener contract.
+      getFile: fileId => bot.api.getFile(fileId, usageAbort.signal as unknown as Parameters<typeof bot.api.getFile>[1]),
+      fetch: services.fetch, signal: usageAbort.signal,
+    });
+    if (source.image) await manager.prompt(key(ctx), imagePrompt(data, source.mimeType, ctx.message?.caption, manager.locale(key(ctx))));
+    else await manager.document(key(ctx), data, source.name ?? "document", source.mimeType, ctx.message?.caption);
+  };
+  bot.on("message:photo", safe(async ctx => {
+    const photos = ctx.message!.photo!;
+    const photo = photos.reduce((best, candidate) => candidate.width * candidate.height > best.width * best.height ? candidate : best);
+    await attachment(ctx, { fileId: photo.file_id, size: photo.file_size, image: true, mimeType: "image/jpeg" });
+  }));
+  bot.on("message:document", safe(async ctx => {
+    const doc = ctx.message!.document!, mimeType = doc.mime_type?.toLowerCase() ?? "application/octet-stream";
+    await attachment(ctx, { fileId: doc.file_id, size: doc.file_size, name: doc.file_name, mimeType, image: IMAGE_MIME_TYPES.has(mimeType) });
+  }));
+  bot.on("message", safe(ctx => reply(ctx, ct(ctx, "unsupportedMessage"))));
+  bot.catch(() => { log("telegram_error"); });
+  return {
+    bot,
+    registerCommands: async () => {
+      const preference = config.locale ?? "auto";
+      await telegramRetry(() => bot.api.setMyCommands(commands(preference === "zh" ? "zh" : "en")));
+      if (preference === "en") {
+        await telegramRetry(() => bot.api.deleteMyCommands({ language_code: "zh" }));
+      } else {
+        await telegramRetry(() => bot.api.setMyCommands(commands("zh"), { language_code: "zh" }));
+      }
+    },
+    abortPendingOperations: () => usageAbort.abort(),
+    dispose: async () => {
+      unsubscribe(); usageAbort.abort();
+      if (usageJob) await usageJob.catch(() => {});
+      await Promise.allSettled([...renderers.values()].map(r => r.dispose()));
+      await Promise.allSettled([...deliveries]);
+    },
+  };
+}

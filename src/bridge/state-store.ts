@@ -1,0 +1,51 @@
+import { mkdirSync, chmodSync, readFileSync, writeFileSync, renameSync, lstatSync, openSync, closeSync, fsyncSync, unlinkSync } from "node:fs";
+import { dirname } from "node:path";
+import { z } from "zod";
+import type { Locale } from "../i18n.js";
+export interface ChatState {
+  locale?: Locale;
+  activeSessionId?: string; activeSessionCwd?: string; defaultCwd: string;
+  preferredModel?: string; preferredEffort?: string; preferredMode?: string; updatedAt: string;
+}
+export interface PersistedState { version: 1; chats: Record<string, ChatState> }
+const chatSchema = z.object({
+  locale: z.enum(["zh", "en"]).optional(),
+  activeSessionId: z.string().optional(), activeSessionCwd: z.string().optional(), defaultCwd: z.string(),
+  preferredModel: z.string().optional(), preferredEffort: z.string().optional(), preferredMode: z.string().optional(),
+  updatedAt: z.string(),
+});
+const stateSchema = z.object({ version: z.literal(1), chats: z.record(z.string(), chatSchema) });
+export class StateStore {
+  private state: PersistedState;
+  constructor(readonly file: string) {
+    try {
+      if (!lstatSync(file).isFile()) throw new Error("invalid_state");
+      this.state = stateSchema.parse(JSON.parse(readFileSync(file, "utf8")));
+      chmodSync(dirname(file), 0o700); chmodSync(file, 0o600);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw new Error("状态文件无效，已拒绝覆盖；请在本机检查");
+      this.state = { version: 1, chats: {} };
+    }
+  }
+  get(chatKey: string): ChatState | undefined { const value = this.state.chats[chatKey]; return value ? { ...value } : undefined; }
+  set(chatKey: string, value: ChatState): void {
+    const next = { version: 1 as const, chats: { ...this.state.chats, [chatKey]: { ...value } } };
+    mkdirSync(dirname(this.file), { recursive: true, mode: 0o700 });
+    chmodSync(dirname(this.file), 0o700);
+    const temp = this.file + ".tmp." + process.pid;
+    // Exclusive creation avoids following a stale/malicious temporary-file symlink.
+    let created = false;
+    try {
+      const fd = openSync(temp, "wx", 0o600);
+      created = true;
+      try { writeFileSync(fd, JSON.stringify(next, null, 2) + "\n"); fsyncSync(fd); }
+      finally { closeSync(fd); }
+      renameSync(temp, this.file);
+      const dir = openSync(dirname(this.file), "r");
+      try { fsyncSync(dir); } finally { closeSync(dir); }
+      this.state = next;
+    } finally {
+      if (created) { try { unlinkSync(temp); } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw new Error("状态临时文件清理失败"); } }
+    }
+  }
+}

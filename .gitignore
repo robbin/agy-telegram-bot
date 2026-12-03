@@ -1,0 +1,12 @@
+node_modules/
+dist/
+.env
+.env.*
+!.env.example
+*.log
+.agent-progress.md
+tests/.tmp-*/
+DESIGN.md
+scripts/*.plist
+scripts/*.plist.example
+!scripts/com.example.agy-telegram-bot.plist.example

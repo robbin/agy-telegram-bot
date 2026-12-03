@@ -1,0 +1,66 @@
+import { mkdirSync, realpathSync, statSync, existsSync } from "node:fs";
+import { homedir } from "node:os";
+import { resolve, dirname, basename, relative, isAbsolute } from "node:path";
+import { z } from "zod";
+import { UiError, UiErrorCode, type LocalePreference } from "./i18n.js";
+
+export function expandPath(path: string, home = homedir()): string {
+  return resolve(path === "~" ? home : path.startsWith("~/") ? resolve(home, path.slice(2)) : path);
+}
+export function canonicalPath(path: string): string {
+  const absolute = resolve(path);
+  if (existsSync(absolute)) return realpathSync(absolute);
+  const parent = dirname(absolute);
+  if (parent === absolute) return absolute;
+  return resolve(canonicalPath(parent), basename(absolute));
+}
+export function within(path: string, root: string): boolean {
+  const rel = relative(root, path);
+  return rel === "" || (!rel.startsWith(".." + "/") && rel !== ".." && !isAbsolute(rel));
+}
+export function validateCwd(path: string, roots: string[], stateFile: string, home = homedir()): string {
+  const cwd = canonicalPath(expandPath(path, home));
+  if (!existsSync(cwd) || !statSync(cwd).isDirectory()) throw new UiError(UiErrorCode.CwdNotDirectory);
+  if (!roots.some(root => within(cwd, canonicalPath(root)))) throw new UiError(UiErrorCode.CwdNotAllowed);
+  if (within(canonicalPath(stateFile), cwd)) throw new UiError(UiErrorCode.CwdContainsState);
+  return cwd;
+}
+const envSchema = z.object({
+  BOT_LOCALE: z.enum(["auto", "en", "zh"]).default("auto"),
+  TELEGRAM_BOT_TOKEN: z.string().trim().min(1),
+  TELEGRAM_ALLOWED_USER_IDS: z.string().trim().regex(/^[1-9]\d*(\s*,\s*[1-9]\d*)*$/),
+  DEFAULT_CWD: z.string().default("~/.agy-telegram-bot"),
+  STATE_FILE: z.string().default("~/.config/agy-telegram-bot/state.json"),
+  ALLOWED_CWD_ROOTS: z.string().default(""),
+  AGY_BINARY: z.string().min(1).default("agy"),
+  AGY_PROCESS_PER_SESSION: z.enum(["true", "false"]).default("true"),
+  CANCEL_TIMEOUT_MS: z.coerce.number().int().positive().default(5000),
+  STARTUP_TIMEOUT_MS: z.coerce.number().int().positive().default(90000),
+  QUIET_NOTICE_MS: z.coerce.number().int().nonnegative().default(0),
+});
+export interface Config {
+  locale: LocalePreference;
+  token: string; allowedIds: Set<number>; defaultCwd: string; stateFile: string;
+  allowedCwdRoots: string[]; agyBinary: string; processPerSession: boolean;
+  cancelTimeoutMs: number; startupTimeoutMs: number; quietNoticeMs: number;
+}
+export function loadConfig(env: NodeJS.ProcessEnv = process.env, home = homedir()): Config {
+  const parsed = envSchema.safeParse(env);
+  if (!parsed.success) throw new Error("环境配置无效，请检查必填项及数值（不输出配置值）");
+  const e = parsed.data;
+  const ids = e.TELEGRAM_ALLOWED_USER_IDS.split(",").map(Number);
+  if (!ids.every(Number.isSafeInteger)) throw new Error("白名单 ID 无效");
+  const stateFile = expandPath(e.STATE_FILE, home);
+  const defaultCwd = expandPath(e.DEFAULT_CWD, home);
+  const roots = e.ALLOWED_CWD_ROOTS.trim()
+    ? e.ALLOWED_CWD_ROOTS.split(",").map(p => canonicalPath(expandPath(p.trim(), home))) : [canonicalPath(home)];
+  // Check isolation before any mkdir, including a state-file symlink.
+  if (within(canonicalPath(stateFile), canonicalPath(defaultCwd))) throw new UiError(UiErrorCode.CwdContainsState);
+  if (!roots.some(r => within(canonicalPath(defaultCwd), r))) throw new Error("默认目录不在允许范围内");
+  mkdirSync(defaultCwd, { recursive: true, mode: 0o700 });
+  return { locale: e.BOT_LOCALE, token: e.TELEGRAM_BOT_TOKEN, allowedIds: new Set(ids),
+    defaultCwd: validateCwd(defaultCwd, roots, stateFile, home), stateFile,
+    allowedCwdRoots: roots, agyBinary: e.AGY_BINARY,
+    processPerSession: e.AGY_PROCESS_PER_SESSION === "true", cancelTimeoutMs: e.CANCEL_TIMEOUT_MS,
+    startupTimeoutMs: e.STARTUP_TIMEOUT_MS, quietNoticeMs: e.QUIET_NOTICE_MS };
+}

@@ -1,0 +1,155 @@
+# AGY Telegram Bot
+
+[English](./README.md) | 简体中文
+
+用 Telegram 打造的轻量级移动端 Google Antigravity。
+
+Google Antigravity 目前没有官方移动端 App。`agy-telegram-bot` 将 Telegram 私聊直接桥接到常开电脑上的官方 Antigravity CLI（`agy acp`）——只要在一台一直开机的电脑上安装并登录官方 `agy`、运行这个小工具，你就能在手机或任意设备的 Telegram 里直接发消息，随时远程使用你的 Antigravity 与 Gemini 订阅套餐。
+
+无需公网服务器，无需反向代理，无需额外 API Key，也不依赖任何非官方私有协议。
+
+## 工作原理
+
+```text
+Telegram（手机 / 桌面端） <-- 长轮询 --> agy-telegram-bot（本机） <-- stdio ACP --> 官方 agy CLI
+```
+
+- 部署在任意一台常开的 macOS 或 Linux 电脑上，直接复用本机已登录的官方 `agy`。
+- 通过 Telegram 长轮询对外拉取消息，不需要公网 IP、域名或开放端口。
+- 仅调用未修改的官方 `agy acp`（以及 `agy -p /usage`）接口，不读取 Google OAuth 凭据，也不碰私有数据库。
+
+## 核心特性
+
+- 手机随时用上 Gemini 订阅套餐：直接复用本机 `agy` 登录态与订阅额度，内置 `/usage` 查询剩余窗口额度。
+- 贴合移动端的对话体验：流式进度刷新、超过 4096 字符及围栏代码块自动分段、任务运行中直接发消息插话纠偏（steer），以及随时 `/cancel` 取消。
+- 完整的会话与参数控制：支持 `/new`、`/sessions`、`/resume`，实时 `/model` / `/effort` / `/mode` 内联按钮切换并跨会话记住偏好，`/status` 查看上下文占用，`/compact` 压缩上下文与原生斜杠命令透传。
+- 交互式审批与提问表单：支持工具权限审批按钮（如 `Allow` / `Deny`），以及 Agent 提问表单（单选、多选勾选提交、自由文本）。
+- 图片与文件输入：支持直接发图片（以 image block 传给模型）或发送 10MB 以内的文件（以 `0600` 权限落盘到当前工作区供 Agent 读取）。
+- 自动中英文双语：按 Telegram 客户端的 `language_code` 自动切换中/英文提示与原生命令菜单，也支持通过 `BOT_LOCALE` 手动固定语言。
+- 默认私密安全：严格限制私聊与白名单 Telegram User ID，状态文件与工作目录隔离，日志与报错统一脱敏。
+
+## 运行前提
+
+- 一台保持开机的 macOS 或 Linux 电脑
+- Node.js >= 24 与 pnpm（由 Corepack 提供）
+- 已安装并在终端完成登录的官方 Google Antigravity CLI（`agy >= 1.5.15`，可用 `agy --version` 验证）
+- 一个通过 `@BotFather` 创建的 Telegram Bot Token
+- 你自己的 Telegram 数字 User ID（例如通过 `@userinfobot` 获取）
+
+## 快速开始
+
+1. 克隆仓库并安装依赖：
+
+```sh
+git clone https://github.com/robbin/agy-telegram-bot.git
+cd agy-telegram-bot
+pnpm install --frozen-lockfile
+```
+
+2. 创建 `.env` 并收紧文件权限：
+
+```sh
+cp .env.example .env
+chmod 600 .env
+```
+
+编辑 `.env`，填写两个必填项：
+
+```env
+TELEGRAM_BOT_TOKEN=123456:替换为你的BotToken
+TELEGRAM_ALLOWED_USER_IDS=123456789
+```
+
+3. 构建并启动：
+
+```sh
+pnpm build
+pnpm start
+```
+
+4. 打开 Telegram 找到你的 Bot，在私聊中发送 `/help` 或 `/status` 即可开始使用。
+
+本地调试可直接运行 `pnpm dev`。
+
+## 常用命令
+
+| 命令 | 参数 | 说明 |
+| --- | --- | --- |
+| `/new` | `[force] [path]` | 开启干净新会话并继承偏好模型、思考档位和模式；加 `force` 会先取消运行中的任务 |
+| `/model` | `[关键词]` | 弹出实时模型列表按钮，或按唯一关键词切换模型 |
+| `/effort` | `[档位]` | 在当前模型支持时调整思考强度 |
+| `/mode` | `[模式]` | 切换执行模式（`default`、`accept-edits`、`auto`、`plan`） |
+| `/sessions` | `[all]` | 列出最近 8 条历史会话及一键恢复按钮 |
+| `/resume` | `<序号或ID>` | 按列表序号或完整/前缀会话 ID 恢复历史会话 |
+| `/cancel` | | 取消当前运行中的任务 |
+| `/cwd` | `[path]` | 查看或修改下次 `/new` 使用的默认工作目录 |
+| `/status` | | 查看 CLI 版本、ACP 连接、当前会话、模型/档位/模式、任务状态与上下文占用 |
+| `/compact` | `[说明]` | 向当前会话发送 `/compact` 压缩上下文 |
+| `/usage` | | 通过 `agy -p /usage --output-format json` 查询账号模型额度 |
+| `/help` | | 查看全部命令与使用说明 |
+
+补充说明：
+
+- 任务运行中直接发送普通文字即可插话纠偏（steer）。
+- 除内置命令外，当前会话通过 `available_commands_update` 公布的原生斜杠命令会自动透传给 `agy`。
+- 图片及 `PNG`/`JPEG`/`WebP`/`GIF` 图片文档（10MB 以内）会直接以 image block 发送；其他 10MB 以内文件会以 `0600` 权限保存到 `<activeSessionCwd>/.telegram-uploads/` 并在提示中附带路径供 Agent 读取。
+
+## 环境变量配置
+
+完整模板见 [`.env.example`](./.env.example)：
+
+| 变量名 | 默认值 | 说明 |
+| --- | --- | --- |
+| `TELEGRAM_BOT_TOKEN` | 必填 | 从 `@BotFather` 获取的 Bot Token |
+| `TELEGRAM_ALLOWED_USER_IDS` | 必填 | 允许使用该 Bot 的 Telegram 数字 User ID（逗号分隔） |
+| `BOT_LOCALE` | `auto` | `auto` 按 Telegram `language_code` 自动切换（中文 `zh*` 用中文，其余用英文）；可设 `zh` 或 `en` 强制锁定 |
+| `DEFAULT_CWD` | `~/.agy-telegram-bot` | 默认 Agent 工作目录（启动时以 `0700` 自动创建） |
+| `ALLOWED_CWD_ROOTS` | 空 | 允许切换的工作目录根路径（逗号分隔）；留空默认限制在当前用户家目录内 |
+| `STATE_FILE` | `~/.config/agy-telegram-bot/state.json` | 桥接状态文件（会话 ID、偏好配置、语言记忆），与工作目录强制隔离 |
+| `AGY_BINARY` | `agy` | 官方 `agy` 可执行文件路径（在 `launchd` / `systemd` 下建议填绝对路径） |
+| `AGY_PROCESS_PER_SESSION` | `true` | 启动 `agy acp` 时附带 `--process-per-session` |
+| `CANCEL_TIMEOUT_MS` | `5000` | 发送 `/cancel` 后的兜底超时时间（毫秒），超时后强制重置后端进程 |
+| `STARTUP_TIMEOUT_MS` | `90000` | `initialize` 及控制类 RPC 超时时间（毫秒） |
+| `QUIET_NOTICE_MS` | `0` | 无前台工具或审批时的静默提醒阈值（毫秒）；`0` 关闭，触发时只提醒不中断任务 |
+
+## 后台常驻部署
+
+### macOS（`launchd`）
+
+仓库提供了通用模板 [`scripts/com.example.agy-telegram-bot.plist.example`](./scripts/com.example.agy-telegram-bot.plist.example)：
+
+1. 复制模板到 `~/Library/LaunchAgents/com.example.agy-telegram-bot.plist`。
+2. 将 `/path/to/node` 替换为稳定的 Node.js >= 24 绝对路径（避免使用临时 shell 会话路径），将 `/path/to/agy-telegram-bot` 和 `YOUR_USER` 替换为实际路径，并在 `.env` 中把 `AGY_BINARY` 设为 `agy` 的绝对路径。
+3. 校验并加载：
+
+```sh
+plutil -lint ~/Library/LaunchAgents/com.example.agy-telegram-bot.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.example.agy-telegram-bot.plist
+```
+
+macOS 提示：建议在本地桌面会话或 `launchd` 下常驻运行，避免在 SSH 终端长期运行导致 macOS 钥匙串锁定时鉴权失效。
+
+### Linux（`systemd`）
+
+可在 `~/.config/systemd/user/agy-telegram-bot.service` 新建用户级服务，将 `ExecStart` 指向 Node >= 24 可执行文件并传入 `--env-file=/path/to/agy-telegram-bot/.env /path/to/agy-telegram-bot/dist/index.js`，同时在 `.env` 中配置 `AGY_BINARY` 绝对路径，最后运行 `systemctl --user enable --now agy-telegram-bot` 启用。
+
+## 安全边界与已知限制
+
+- 仅限私聊白名单：群组消息与非白名单用户会被静默忽略。
+- 非操作系统沙箱：底层 `agy` 以本机当前用户权限运行；状态文件隔离用于防止误改桥接状态，不等于系统级隔离，点击 Allow 审批命令前请审慎核对。
+- 不在 Telegram 托管登录：认证问题需在宿主机终端运行 `agy` 或 `agy acp --login` 完成，登录链接、Token 和原始 `stderr` 绝不转发给 Telegram 或写入日志。
+- 暂不包含：群组与话题模式、音视频转写、URL/数值/复杂多字段表单、静默卡死自动续跑。
+
+## 开发与测试
+
+```sh
+pnpm typecheck
+pnpm build
+pnpm test
+```
+
+全部自动化测试基于本地离线模拟固件（`tests/fixture-acp.mjs`）运行，不访问外网，也不消耗真实账号额度。
+
+## 开源协议
+
+[MIT](./LICENSE)

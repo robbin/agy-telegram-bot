@@ -1,0 +1,180 @@
+import { z } from "zod";
+import type { OwnedTransport } from "./transport.js";
+import { log } from "../logger.js";
+import { configOptionSchema, elicitationSchema, permissionSchema, sessionInfoSchema, sessionSchema, updateSchema,
+  type AcpConfigOption, type JsonRpcMessage, type PermissionOutcome, type PermissionRequest,
+  type PromptContentBlock, type ElicitationRequest, type ElicitationResult,
+  type PromptResult, type RpcId, type SessionInfo, type SessionUpdate } from "./types.js";
+export type { AcpConfigOption } from "./types.js";
+
+export interface AcpClient {
+  ensureConnected(): Promise<void>;
+  newSession(cwd: string): Promise<{ sessionId: string; configOptions: AcpConfigOption[] }>;
+  resumeSession(sessionId: string, cwd: string): Promise<{ sessionId: string; configOptions: AcpConfigOption[] }>;
+  closeSession(sessionId: string): Promise<void>;
+  listSessions(cwd?: string): Promise<SessionInfo[]>;
+  setConfigOption(sessionId: string, configId: string, value: string): Promise<AcpConfigOption[]>;
+  prompt(sessionId: string, content: string | PromptContentBlock[]): { rpcId: number; promise: Promise<PromptResult> };
+  cancel(sessionId: string): Promise<void>;
+  respondPermission(rpcId: RpcId, outcome: PermissionOutcome): Promise<void>;
+  onSessionUpdate(handler: (sessionId: string, update: SessionUpdate) => void): () => void;
+  onPermissionRequest(handler: (req: PermissionRequest) => void): () => void;
+  onElicitationRequest(handler: (req: ElicitationRequest) => void): () => void;
+  respondElicitation(rpcId: RpcId, result: ElicitationResult): Promise<void>;
+  onDisconnect(handler: (reason: string) => void): () => void;
+  forceReset(reason: string): Promise<void>;
+  dispose(): Promise<void>;
+}
+interface Pending { resolve: (value: unknown) => void; reject: (error: Error) => void; timer?: ReturnType<typeof setInterval> }
+export class RpcAcpClient implements AcpClient {
+  private transport?: OwnedTransport;
+  private connecting?: Promise<void>;
+  private resetting: Promise<void> = Promise.resolve();
+  private disposed = false;
+  private nextId = 1;
+  private pending = new Map<RpcId, Pending>();
+  private updates = new Set<(id: string, update: SessionUpdate) => void>();
+  private permissions = new Set<(req: PermissionRequest) => void>();
+  private disconnects = new Set<(reason: string) => void>();
+  private questions = new Set<(req: ElicitationRequest) => void>();
+  private unsubscribes: Array<() => void> = [];
+  get pid(): number | undefined { return this.transport?.pid; }
+  get connected(): boolean { return this.transport?.usable === true; }
+  constructor(private createTransport: () => OwnedTransport, private startupTimeoutMs = 90000) {}
+  ensureConnected(): Promise<void> {
+    if (this.disposed) return Promise.reject(new Error("client_disposed"));
+    if (this.connecting) return this.connecting;
+    if (this.transport?.usable) return Promise.resolve();
+    const connecting = (async () => {
+      await this.resetting;
+      if (this.disposed) throw new Error("client_disposed");
+      const transport = this.createTransport();
+      this.transport = transport;
+      this.unsubscribes = [transport.onMessage(frame => {
+        if (this.transport === transport) this.receive(frame);
+      }), transport.onError(reason => { if (this.transport === transport) void this.forceReset(reason).catch(() => {}); })];
+      try {
+        const result = await this.request("initialize", {
+          protocolVersion: 1, clientInfo: { name: "agy-telegram-bot", version: "0.1.0" }, clientCapabilities: { elicitation: { form: {} } },
+        }).promise;
+        if (!z.object({ protocolVersion: z.literal(1) }).safeParse(result).success) throw new Error("protocol_mismatch");
+      } catch {
+        await this.forceReset("initialize_failed");
+        throw new Error("ACP 初始化失败；请检查本机 agy 登录状态");
+      }
+    })();
+    this.connecting = connecting;
+    void connecting.finally(() => { if (this.connecting === connecting) this.connecting = undefined; }).catch(() => {});
+    return connecting;
+  }
+  private request(method: string, params: unknown, timeout = this.startupTimeoutMs): { rpcId: number; promise: Promise<unknown> } {
+    const rpcId = this.nextId++;
+    const transport = this.transport;
+    const promise = new Promise<unknown>((resolve, reject) => {
+      const pending: Pending = { resolve, reject };
+      this.pending.set(rpcId, pending);
+      if (timeout > 0) {
+        let deadline = Date.now() + timeout, previous = Date.now();
+        pending.timer = setInterval(() => {
+          const now = Date.now(), delta = now - previous;
+          previous = now;
+          if (delta > 5000 || delta < 0) deadline = now + timeout;
+          if (now >= deadline) void this.forceReset("rpc_timeout").catch(() => {});
+        }, Math.min(250, timeout));
+        pending.timer.unref();
+      }
+      // Defer writing until the caller can register rpcId in inFlightPrompts.
+      queueMicrotask(() => {
+        if (!transport?.usable || this.transport !== transport) { this.reject(rpcId, "backend_unavailable"); return; }
+        void transport.send({ jsonrpc: "2.0", id: rpcId, method, params }).catch(() => {
+          this.reject(rpcId, "backend_pipe_failed");
+          if (this.transport === transport) void this.forceReset("backend_pipe_failed").catch(() => {});
+        });
+      });
+    });
+    return { rpcId, promise };
+  }
+  private reject(id: RpcId, reason: string): void {
+    const pending = this.pending.get(id);
+    if (!pending) return;
+    this.pending.delete(id); if (pending.timer) clearInterval(pending.timer);
+    pending.reject(new Error(reason));
+  }
+  private receive(frame: JsonRpcMessage): void {
+    try {
+      if (frame.method === "session/update") {
+        const params = z.object({ sessionId: z.string(), update: updateSchema }).parse(frame.params);
+        for (const handler of this.updates) handler(params.sessionId, params.update);
+      } else if (frame.method === "session/request_permission" && frame.id !== undefined) {
+        const req = { ...permissionSchema.parse(frame.params), rpcId: frame.id };
+        if (!this.permissions.size) void this.respondPermission(frame.id, { outcome: "cancelled" }).catch(() => {});
+        else for (const handler of this.permissions) handler(req);
+      } else if (frame.method === "elicitation/create" && frame.id !== undefined) {
+        const parsed = elicitationSchema.safeParse(frame.params);
+        if (!parsed.success || !this.questions.size) {
+          void this.respondElicitation(frame.id, { action: "decline" }).catch(() => {});
+        } else for (const handler of this.questions) handler({ ...parsed.data, rpcId: frame.id });
+      } else if (frame.method && frame.id !== undefined) {
+        void this.transport?.send({ jsonrpc: "2.0", id: frame.id, error: { code: -32601, message: "Method not supported" } }).catch(() => {});
+      } else if (!frame.method && frame.id !== undefined) {
+        const pending = this.pending.get(frame.id);
+        if (!pending) return;
+        this.pending.delete(frame.id); if (pending.timer) clearInterval(pending.timer);
+        // Never propagate remote error.message/data: they can contain prompts or credentials.
+        if (frame.error) pending.reject(new Error("ACP 请求失败（错误代码 " + frame.error.code + "）"));
+        else pending.resolve(frame.result);
+      }
+    } catch { void this.forceReset("invalid_protocol").catch(() => {}); }
+  }
+  private async call(method: string, params: unknown): Promise<unknown> {
+    await this.ensureConnected(); return this.request(method, params).promise;
+  }
+  async newSession(cwd: string) { return sessionSchema.parse(await this.call("session/new", { cwd, mcpServers: [] })); }
+  async resumeSession(sessionId: string, cwd: string) {
+    const result = await this.call("session/resume", { sessionId, cwd, mcpServers: [] });
+    // ACP resume may omit sessionId; the requested id remains authoritative.
+    return sessionSchema.parse({ sessionId, ...(typeof result === "object" && result ? result : {}) });
+  }
+  async closeSession(sessionId: string): Promise<void> { await this.call("session/close", { sessionId }); }
+  async listSessions(cwd?: string): Promise<SessionInfo[]> {
+    return z.object({ sessions: z.array(sessionInfoSchema) }).parse(await this.call("session/list", { cwd })).sessions;
+  }
+  async setConfigOption(sessionId: string, configId: string, value: string): Promise<AcpConfigOption[]> {
+    return z.object({ configOptions: z.array(configOptionSchema) }).parse(
+      await this.call("session/set_config_option", { sessionId, configId, value })).configOptions;
+  }
+  prompt(sessionId: string, content: string | PromptContentBlock[]): { rpcId: number; promise: Promise<PromptResult> } {
+    const prompt = typeof content === "string" ? [{ type: "text", text: content }] : content;
+    const request = this.request("session/prompt", { sessionId, prompt }, 0);
+    return { rpcId: request.rpcId, promise: request.promise.then(result => z.object({ stopReason: z.string(), usage: z.unknown().optional() }).parse(result)) };
+  }
+  async cancel(sessionId: string): Promise<void> {
+    if (!this.transport?.usable) throw new Error("backend_unavailable");
+    await this.transport.send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } });
+  }
+  async respondPermission(rpcId: RpcId, outcome: PermissionOutcome): Promise<void> {
+    if (!this.transport?.usable) throw new Error("backend_unavailable");
+    await this.transport.send({ jsonrpc: "2.0", id: rpcId, result: { outcome } });
+  }
+  async respondElicitation(rpcId: RpcId, result: ElicitationResult): Promise<void> {
+    if (!this.transport?.usable) throw new Error("backend_unavailable");
+    await this.transport.send({ jsonrpc: "2.0", id: rpcId, result });
+  }
+  onElicitationRequest(handler: (req: ElicitationRequest) => void): () => void {
+    this.questions.add(handler); return () => this.questions.delete(handler);
+  }
+  onSessionUpdate(handler: (id: string, update: SessionUpdate) => void): () => void { this.updates.add(handler); return () => this.updates.delete(handler); }
+  onPermissionRequest(handler: (req: PermissionRequest) => void): () => void { this.permissions.add(handler); return () => this.permissions.delete(handler); }
+  onDisconnect(handler: (reason: string) => void): () => void { this.disconnects.add(handler); return () => this.disconnects.delete(handler); }
+  forceReset(reason: string): Promise<void> {
+    const old = this.transport;
+    if (!old) return this.resetting;
+    this.transport = undefined;
+    for (const unsubscribe of this.unsubscribes) unsubscribe(); this.unsubscribes = [];
+    for (const id of this.pending.keys()) this.reject(id, "backend_reset");
+    this.resetting = old.close().catch(() => { log("backend_reset"); });
+    for (const handler of this.disconnects) handler(reason);
+    return this.resetting;
+  }
+  async dispose(): Promise<void> { this.disposed = true; await this.forceReset("shutdown"); }
+}
