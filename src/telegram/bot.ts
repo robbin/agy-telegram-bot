@@ -99,6 +99,7 @@ export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> &
       renderers.set(id, new ProgressRenderer({
         send: async (text, mode) => (await bot.api.sendMessage(e.chatKey, text, { parse_mode: mode })).message_id,
         edit: async (messageId, text, mode) => { await bot.api.editMessageText(e.chatKey, messageId, text, { parse_mode: mode }); },
+        typing: async () => { await bot.api.sendChatAction(e.chatKey, "typing"); },
       }, e.turn, 1500, () => manager.locale(e.chatKey)));
     } else if (e.kind === "turn-update") renderers.get(id)?.update(e.turn);
     else {

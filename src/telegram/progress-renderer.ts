@@ -5,20 +5,35 @@ import { t, type Locale } from "../i18n.js";
 export interface ProgressPort {
   send(text: string, parseMode?: "HTML"): Promise<number>;
   edit(messageId: number, text: string, parseMode?: "HTML"): Promise<void>;
+  typing?(): Promise<void>;
 }
 export class ProgressRenderer {
   private messageId?: number;
   private previous = "";
   private timer?: ReturnType<typeof setInterval>;
+  private typingTimer?: ReturnType<typeof setInterval>;
   private work: Promise<void> = Promise.resolve();
   private flushing = false;
+  private typingInFlight = false;
   private ended = false;
-  constructor(private port: ProgressPort, private turn: ActiveTurn, intervalMs = 1500, private language: Locale | (() => Locale) = "en") {
-    this.work = this.render(t(this.locale(), "processing"), false).catch(() => { log("telegram_error"); });
+  constructor(private port: ProgressPort, private turn: ActiveTurn, intervalMs = 1500,
+    private language: Locale | (() => Locale) = "en", typingIntervalMs = 4000) {
+    this.work = this.render(t(this.locale(), "processing"), false)
+      .then(() => { this.sendTyping(); })
+      .catch(() => { log("telegram_error"); });
     this.timer = setInterval(() => this.flush(), intervalMs);
     this.timer.unref();
+    if (this.port.typing && typingIntervalMs > 0) {
+      this.typingTimer = setInterval(() => this.sendTyping(), typingIntervalMs);
+      this.typingTimer.unref();
+    }
   }
   private locale(): Locale { return typeof this.language === "function" ? this.language() : this.language; }
+  private sendTyping(): void {
+    if (!this.port.typing || this.ended || this.typingInFlight || this.turn.pendingQuestions.size || this.turn.pendingApprovals.size) return;
+    this.typingInFlight = true;
+    void this.port.typing().catch(() => {}).finally(() => { this.typingInFlight = false; });
+  }
   update(turn: ActiveTurn): void { this.turn = turn; }
   flush(): void {
     if (this.ended || this.flushing) return;
@@ -60,6 +75,7 @@ export class ProgressRenderer {
     if (this.ended) return this.work;
     this.ended = true; this.turn = turn;
     if (this.timer) clearInterval(this.timer);
+    if (this.typingTimer) clearInterval(this.typingTimer);
     this.work = this.work.then(async () => {
       const text = turnText(turn);
       const locale = this.locale(), status = t(locale, outcome);
@@ -73,5 +89,10 @@ export class ProgressRenderer {
     }).catch(() => { log("telegram_error"); });
     return this.work;
   }
-  async dispose(): Promise<void> { this.ended = true; if (this.timer) clearInterval(this.timer); await this.work; }
+  async dispose(): Promise<void> {
+    this.ended = true;
+    if (this.timer) clearInterval(this.timer);
+    if (this.typingTimer) clearInterval(this.typingTimer);
+    await this.work;
+  }
 }

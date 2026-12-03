@@ -66,6 +66,33 @@ test("progress defaults to 1.5s throttle, deduplicates, and delivers final in pl
   renderer.flush(); await sleep(10); assert.equal(edits.length, 1);
   await renderer.finish(turn, "completed"); assert.equal(edits.at(-1), "hello");
 });
+test("progress sends typing indicator periodically, pauses on user prompts, ignores errors, and stops on finish", async t => {
+  const tracker = new TurnTracker(() => {}, () => {}), turn = tracker.register("s", 1);
+  const events: string[] = [];
+  let typings = 0;
+  const renderer = new ProgressRenderer({
+    send: async () => { events.push("send"); return 1; },
+    edit: async () => { events.push("edit"); },
+    typing: async () => {
+      events.push("typing");
+      if (++typings === 2) throw new Error("transient network error");
+    },
+  }, turn, 60000, "zh", 40);
+  t.after(() => renderer.dispose());
+  await until(() => typings >= 2, 500);
+  assert.equal(events[0], "send");
+  assert.equal(events[1], "typing");
+  turn.pendingApprovals.add("a");
+  const pausedAt = typings;
+  await sleep(100);
+  assert.equal(typings, pausedAt);
+  turn.pendingApprovals.clear();
+  await until(() => typings > pausedAt, 500);
+  await renderer.finish(turn, "completed");
+  const finishedAt = typings;
+  await sleep(100);
+  assert.equal(typings, finishedAt);
+});
 test("long final progress output is serialized, complete, and <=4096 per message", async () => {
   const tracker = new TurnTracker(() => {}, () => {}), turn = tracker.register("s", 1);
   turn.currentSegmentText = "x".repeat(9000);
