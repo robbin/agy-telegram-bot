@@ -2,9 +2,9 @@
 
 English | [简体中文](./README.zh-CN.md)
 
-A lightweight mobile client for Google Antigravity, powered by Telegram.
+Chat with Google Antigravity right from Telegram.
 
-Google Antigravity does not have an official mobile app. `agy-telegram-bot` bridges Telegram private chats to the official Antigravity CLI (`agy acp`) running on your always-on computer—so you can message your own bot from your phone or any device and use your Antigravity / Gemini subscription remotely.
+`agy-telegram-bot` is a lightweight bridge between Telegram private chats and the official Google Antigravity CLI (`agy acp`) running on your always-on computer. Instead of opening a web dashboard or installing another app, you can message your personal Telegram bot from your phone or any device to use your Antigravity / Gemini subscription remotely.
 
 No public server, no reverse proxy, no extra API keys, and no unofficial protocols.
 
@@ -20,8 +20,8 @@ Telegram (Phone / Desktop)  <-- long polling -->  agy-telegram-bot (Local)  <-- 
 
 ## Features
 
-- Use your existing subscription on mobile: reuses your local `agy` sign-in and Antigravity / Gemini plan quota with no extra API keys.
-- Real-time mobile chat experience: throttled live progress updates, automatic 4096-character splitting with fenced code-block repair, in-flight steering (send another message while a task is running), and `/cancel`.
+- Use your existing subscription from Telegram: reuses your local `agy` sign-in and Antigravity / Gemini plan quota with no extra API keys.
+- Native chat experience: throttled live progress updates, automatic 4096-character splitting with fenced code-block repair, in-flight steering (send another message while a task is running), and `/cancel`.
 - Full session & model control: `/new`, `/sessions`, `/resume`, live `/model`, `/effort`, and `/mode` inline buttons with persisted preferences across sessions, `/status` with context window usage, `/compact`, native slash-command passthrough, and `/usage` quota lookup.
 - Interactive approvals & forms: inline buttons for tool permission requests (`Allow` / `Deny`) and agent elicitation forms (single-select, multi-select, and free text).
 - Images & files: send photos or image documents directly as image blocks, or upload files up to 10MB safely into the active workspace for the agent to read.

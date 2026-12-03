@@ -2,9 +2,9 @@
 
 [English](./README.md) | 简体中文
 
-用 Telegram 打造的轻量级移动端 Google Antigravity。
+直接在 Telegram 里使用你的 Google Antigravity。
 
-Google Antigravity 目前没有官方移动端 App。`agy-telegram-bot` 将 Telegram 私聊直接桥接到常开电脑上的官方 Antigravity CLI（`agy acp`）——只要在一台一直开机的电脑上安装并登录官方 `agy`、运行这个小工具，你就能在手机或任意设备的 Telegram 里直接发消息，随时远程使用你的 Antigravity 与 Gemini 订阅套餐。
+`agy-telegram-bot` 是一个轻量级的 Telegram 私聊 ↔ 官方 Google Antigravity CLI（`agy acp`）本地桥接器。无需打开网页仪表板或额外安装客户端，只要在一台常开的电脑上安装并登录官方 `agy`、运行这个小工具，你就能在手机或任意设备的 Telegram 里随时发消息，远程使用你的 Antigravity 与 Gemini 订阅套餐。
 
 无需公网服务器，无需反向代理，无需额外 API Key，也不依赖任何非官方私有协议。
 
@@ -20,8 +20,8 @@ Telegram（手机 / 桌面端） <-- 长轮询 --> agy-telegram-bot（本机） 
 
 ## 核心特性
 
-- 手机随时用上 Gemini 订阅套餐：直接复用本机 `agy` 登录态与订阅额度，内置 `/usage` 查询剩余窗口额度。
-- 贴合移动端的对话体验：流式进度刷新、超过 4096 字符及围栏代码块自动分段、任务运行中直接发消息插话纠偏（steer），以及随时 `/cancel` 取消。
+- 直接通过 Telegram 复用订阅套餐：复用本机 `agy` 登录态与 Antigravity / Gemini 订阅额度，内置 `/usage` 查询剩余窗口额度。
+- 贴合聊天的实时交互体验：流式进度刷新、超过 4096 字符及围栏代码块自动分段、任务运行中直接发消息插话纠偏（steer），以及随时 `/cancel` 取消。
 - 完整的会话与参数控制：支持 `/new`、`/sessions`、`/resume`，实时 `/model` / `/effort` / `/mode` 内联按钮切换并跨会话记住偏好，`/status` 查看上下文占用，`/compact` 压缩上下文与原生斜杠命令透传。
 - 交互式审批与提问表单：支持工具权限审批按钮（如 `Allow` / `Deny`），以及 Agent 提问表单（单选、多选勾选提交、自由文本）。
 - 图片与文件输入：支持直接发图片（以 image block 传给模型）或发送 10MB 以内的文件（以 `0600` 权限落盘到当前工作区供 Agent 读取）。
