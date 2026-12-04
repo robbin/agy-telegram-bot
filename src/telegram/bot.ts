@@ -3,7 +3,7 @@ import { basename, resolve } from "node:path";
 import { randomBytes } from "node:crypto";
 import { loadLongTermMemory, MEMORY_FILENAME, MAX_MEMORY_BYTES } from "../bridge/memory.js";
 import { searchHistory } from "../bridge/history.js";
-import { chatKeyFromContext, encodeChatKey, isThreadNotFoundError, isTopicServiceMessage, parseChatKey, sanitizeTopicName, threadOption } from "./topics.js";
+import { chatKeyFromContext, encodeChatKey, isThreadNotFoundError, isServiceMessage, parseChatKey, sanitizeTopicName, threadOption } from "./topics.js";
 import type { Config } from "../config.js";
 import type { SessionInfo } from "../acp/types.js";
 import type { SessionManager, PendingApproval, PendingQuestion, BridgeEvent } from "../bridge/session-manager.js";
@@ -245,7 +245,7 @@ export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> &
   const unsubscribe = manager.onEvent(event);
   bot.use(async (ctx, next) => {
     if (!isAuthorized(ctx.chat, ctx.from, config.allowedIds)) { log("unauthorized_blocked"); return; }
-    if (isTopicServiceMessage(ctx.message) || deletedTopics.has(key(ctx))) return;
+    if (isServiceMessage(ctx.message) || deletedTopics.has(key(ctx))) return;
     // Deletion must not create an empty topic's state or change existing state on API failure.
     const deleting = (!ctx.message || !hasForwardOrigin(ctx.message)) && ctx.hasCommand("topic") &&
       /^delete(?:\s|$)/i.test(argument(ctx));
