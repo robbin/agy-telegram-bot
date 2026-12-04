@@ -6,7 +6,7 @@
 
 ## P0：稳定性与核心体验补齐
 
-- [ ] 后台异步任务与 turn 外结果主动推送
+- [x] 后台异步任务与 turn 外结果主动推送
   - 支持将后台长任务完成后的异步输出主动推送到 Telegram，避免必须用户再次发消息才能看到结果。
 - [x] 文件与媒体反向回传（Agent -> Telegram）
   - 支持 Agent 将本机生成的产物直接发送到 Telegram，而不仅返回本地路径；按类型区分发送（图片用 `sendPhoto` 预览，文档/PDF 用 `sendDocument`，音频用 `sendAudio`）。

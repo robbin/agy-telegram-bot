@@ -5,9 +5,9 @@ import type { SessionInfo } from "../acp/types.js";
 import type { SessionManager, PendingApproval, PendingQuestion, BridgeEvent } from "../bridge/session-manager.js";
 import { log, redact } from "../logger.js";
 import { ProgressRenderer } from "./progress-renderer.js";
-import { OutboundFileError, parseOutboundRequest, safeOutboundFilename, type OutboundFileRequest, type OutboundFileErrorCode } from "../bridge/outbound-files.js";
+import { OutboundFileError, extractOutboundFiles, parseOutboundRequest, safeOutboundFilename, type OutboundFileRequest, type OutboundFileErrorCode } from "../bridge/outbound-files.js";
 import { sendOutboundFile } from "./outbound.js";
-import { telegramRetry, splitText, formatContextUsage } from "./formatter.js";
+import { telegramRetry, sendFormatted, splitText, formatContextUsage } from "./formatter.js";
 import { queryUsage, formatUsageResult, type UsageResult } from "../acp/usage.js";
 import { AttachmentError, downloadAttachment, imagePrompt, IMAGE_MIME_TYPES, type AttachmentSource } from "./attachments.js";
 import { commands, help, t, resolveLocale, UiError, formatUiError, formatCardStatus, type MessageKey } from "../i18n.js";
@@ -34,6 +34,13 @@ export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> &
   const usageAbort = new AbortController();
   let usageJob: Promise<UsageResult> | undefined;
   const deliveries = new Set<Promise<unknown>>();
+  const outputJobs = new Map<string, Promise<unknown>>();
+  const ordered = <T>(chatKey: string, action: () => Promise<T>): Promise<T> => {
+    const job = (outputJobs.get(chatKey) ?? Promise.resolve()).catch(() => {}).then(action);
+    outputJobs.set(chatKey, job);
+    void job.finally(() => { if (outputJobs.get(chatKey) === job) outputJobs.delete(chatKey); }).catch(() => {});
+    return job;
+  };
   const deliver = (job: Promise<unknown>) => {
     deliveries.add(job);
     void job.catch(() => { log("telegram_error"); }).finally(() => deliveries.delete(job));
@@ -44,10 +51,10 @@ export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> &
     invalidPath: "outboundInvalidPath", notFound: "outboundNotFound", notFile: "outboundNotFile",
     notAllowed: "outboundNotAllowed", blocked: "outboundBlocked", empty: "outboundEmpty", tooLarge: "outboundTooLarge",
   } as const satisfies Record<OutboundFileErrorCode, MessageKey>;
-  const sendFiles = async (chatKey: string, requests: OutboundFileRequest[], truncated: number) => {
+  const sendFiles = async (chatKey: string, requests: OutboundFileRequest[], truncated: number, baseCwd = manager.outboundBaseCwd(chatKey)) => {
     for (const request of requests) {
       try {
-        const file = manager.prepareOutboundFile(chatKey, request.rawPath, request.caption);
+        const file = manager.prepareOutboundFile(chatKey, request.rawPath, request.caption, baseCwd);
         await sendOutboundFile(bot.api, chatKey, file);
       } catch (error) {
         const blocked = error instanceof OutboundFileError;
@@ -103,6 +110,21 @@ export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> &
     void job.finally(() => { if (questionJobs.get(q.token) === job) questionJobs.delete(q.token); });
   };
   const event = (e: BridgeEvent) => {
+    if (e.kind === "async-typing") {
+      void bot.api.sendChatAction(e.chatKey, "typing").catch(() => {}); return;
+    }
+    if (e.kind === "async-output") {
+      // Capture cwd before queuing: /new or /resume may switch sessions during delivery.
+      const baseCwd = manager.outboundBaseCwd(e.chatKey);
+      const { text: cleanText, requests, truncated } = extractOutboundFiles(e.text);
+      deliver(ordered(e.chatKey, async () => {
+        if (cleanText.trim()) {
+          for (const chunk of splitText(cleanText))
+            await sendFormatted(chunk, (body, mode) => bot.api.sendMessage(e.chatKey, body, { parse_mode: mode }));
+        } else if (requests.length) await send(e.chatKey, tr(e.chatKey, "outboundCompleted", { count: requests.length }));
+        if (requests.length || truncated) await sendFiles(e.chatKey, requests, truncated, baseCwd);
+      })); return;
+    }
     if (e.kind === "notice") { deliver(send(e.chatKey, tr(e.chatKey, e.code, e.values))); return; }
     if (e.kind === "approval") {
       deliver((async () => {
@@ -120,11 +142,12 @@ export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> &
     if (e.kind === "question" || e.kind === "question-update" || e.kind === "question-end") { refreshQuestion(e.question); return; }
     const id = e.turn.turnId;
     if (e.kind === "turn-start") {
+      const baseCwd = manager.outboundBaseCwd(e.chatKey);
       renderers.set(id, new ProgressRenderer({
-        send: async (text, mode) => (await bot.api.sendMessage(e.chatKey, text, { parse_mode: mode })).message_id,
-        edit: async (messageId, text, mode) => { await bot.api.editMessageText(e.chatKey, messageId, text, { parse_mode: mode }); },
+        send: (text, mode) => ordered(e.chatKey, async () => (await bot.api.sendMessage(e.chatKey, text, { parse_mode: mode })).message_id),
+        edit: (messageId, text, mode) => ordered(e.chatKey, async () => { await bot.api.editMessageText(e.chatKey, messageId, text, { parse_mode: mode }); }),
         typing: async () => { await bot.api.sendChatAction(e.chatKey, "typing"); },
-        sendFiles: (requests, truncated) => sendFiles(e.chatKey, requests, truncated),
+        sendFiles: (requests, truncated) => ordered(e.chatKey, () => sendFiles(e.chatKey, requests, truncated, baseCwd)),
       }, e.turn, 1500, () => manager.locale(e.chatKey)));
     } else if (e.kind === "turn-update") renderers.get(id)?.update(e.turn);
     else {

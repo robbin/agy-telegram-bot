@@ -22,6 +22,7 @@ Telegram (Phone / Desktop)  <-- long polling -->  agy-telegram-bot (Local)  <-- 
 
 - Use your existing subscription from Telegram: reuses your local `agy` sign-in and Antigravity / Gemini plan quota with no extra API keys.
 - Native chat experience: throttled live progress updates, automatic 4096-character splitting with fenced code-block repair, in-flight steering (send another message while a task is running), and `/cancel`.
+- Background results pushed automatically: out-of-turn output from background commands, schedules and sub-agents is collected with tool-aware settling and throttled typing; no extra user message is needed. Resume history and known old-turn message/tool echoes are ignored; metadata or thought/tool-only activity never sends empty messages.
 - Full session & model control: `/new`, `/sessions`, `/resume`, live `/model`, `/effort`, and `/mode` inline buttons with persisted preferences across sessions, `/status` with context window usage, `/compact`, native slash-command passthrough, and `/usage` quota lookup.
 - Interactive approvals & forms: inline buttons for tool permission requests (`Allow` / `Deny`) and agent elicitation forms (single-select, multi-select, and free text).
 - Images & files: send photos or image documents directly as image blocks, or upload files up to 10MB safely into the active workspace for the agent to read.
@@ -105,11 +106,11 @@ To return generated files automatically, ask the agent to put each directive on 
 [[send-file: reports/result.pdf | Optional caption]]
 ```
 
-Only completed turns send files (at most 10 per turn); directives are removed from the displayed reply. Directives inside backtick/tilde code fences and ordinary Markdown links do not trigger uploads. This protocol is not injected into ordinary user prompts.
+Completed turns and settled background async outputs can send files (at most 10 per turn/output batch); `[[send-file: ...]]` directives are removed from the displayed reply. Directives inside backtick/tilde code fences and ordinary Markdown links do not trigger uploads. This protocol is not injected into ordinary user prompts.
 
 Outbound files must be nonempty and at most 50MB. PNG/JPEG/WebP up to 10MB use photos (larger images use documents); MP3/M4A/OGG/WAV/FLAC/AAC use audio; all other formats, including GIF/SVG/PDF, use documents. Telegram 400 errors for photo/audio automatically fall back to a document once. Captions are plain text, limited to 1024 characters.
 
-Both channels enforce `ALLOWED_CWD_ROOTS` after symlink resolution, isolate the bridge state file and its temporary files, and block sensitive credential/config directories, dotenv files (except example/sample/template files), private keys, certificates and known credential filenames. Files are validated and read from an opened descriptor; Telegram receives only an in-memory buffer, never a host path. Failures show only a sanitized basename and category; logs contain neither filenames nor paths. This denylist is defense in depth, not content scanning or an OS sandbox; keep allowed roots narrow.
+Manual, turn-completion and background async deliveries all enforce `ALLOWED_CWD_ROOTS` after symlink resolution, isolate the bridge state file and its temporary files, and block sensitive credential/config directories, dotenv files (except example/sample/template files), private keys, certificates and known credential filenames. Files are validated and read from an opened descriptor; Telegram receives only an in-memory buffer, never a host path. Failures show only a sanitized basename and category; logs contain neither filenames nor paths. This denylist is defense in depth, not content scanning or an OS sandbox; keep allowed roots narrow.
 
 ## Configuration
 

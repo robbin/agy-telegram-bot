@@ -132,6 +132,11 @@ if (mode.startsWith("usage-")) {
       const sessionId = method === "session/new" ? "session-" + (++count) : params.sessionId;
       const state = fresh(params.cwd); sessions.set(sessionId, state);
       if (mode === "phase2") update(sessionId, { sessionUpdate: "available_commands_update", availableCommands: [{ name: "compact" }, { name: "native-test" }] });
+      if (mode === "async-history") {
+        update(sessionId, { sessionUpdate: "agent_message_chunk", messageId: "history", content: { type: "text", text: "HISTORY_MUST_NOT_SEND" } });
+        update(sessionId, { sessionUpdate: "tool_call", toolCallId: "history-tool", status: "in_progress" });
+        update(sessionId, { sessionUpdate: "usage_update", used: 20, size: 100 });
+      }
       // Real resume may omit sessionId.
       response(id, { ...(method === "session/new" ? { sessionId } : {}), configOptions: config(state) });
     } else if (method === "session/close") { stop(params.sessionId); response(id, {}); }
@@ -144,6 +149,7 @@ if (mode.startsWith("usage-")) {
       if (params.configId === "model") { state.model = params.value; state.effort = "high"; }
       if (params.configId === "thought_level") state.effort = params.value;
       if (params.configId === "mode") state.mode = params.value;
+      if (mode === "async-history") update(params.sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "PREFERENCE_REPLAY_MUST_NOT_SEND" } });
       update(params.sessionId, { sessionUpdate: "config_option_update", configOptions: config(state) });
       response(id, { configOptions: config(state) });
     } else if (method === "session/list") {
