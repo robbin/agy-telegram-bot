@@ -78,7 +78,8 @@ export class ProgressRenderer {
     if (this.typingTimer) clearInterval(this.typingTimer);
     this.work = this.work.then(async () => {
       const text = turnText(turn);
-      const locale = this.locale(), status = t(locale, outcome);
+      const locale = this.locale(), status = t(locale, outcome === "failed" && turn.failureKind === "overloaded" ? "failedOverloaded" :
+        outcome === "failed" && turn.failureKind === "rate_limited" ? "failedRateLimited" : outcome);
       const result = outcome === "completed" ? text || status : status + (text ? "\n\n" + text : "");
       const chunks = splitText(result);
       if (chunks.length === 1 && chunks[0]!.length <= 3800) await this.render(chunks[0]!, true);

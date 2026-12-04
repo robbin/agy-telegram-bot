@@ -7,6 +7,23 @@ import { configOptionSchema, elicitationSchema, permissionSchema, sessionInfoSch
   type PromptResult, type RpcId, type SessionInfo, type SessionUpdate } from "./types.js";
 export type { AcpConfigOption } from "./types.js";
 
+export type AcpErrorKind = "overloaded" | "rate_limited" | "unknown";
+export class AcpRpcError extends Error {
+  constructor(readonly code: number, readonly kind: AcpErrorKind = "unknown") {
+    super("ACP 请求失败（错误代码 " + code + "）");
+    this.name = "AcpRpcError";
+  }
+}
+function errorKind(message: string, data: unknown): AcpErrorKind {
+  // Classification only: never retain or propagate the remote body.
+  let serialized = "";
+  try { serialized = JSON.stringify(data) ?? ""; } catch { /* Unserializable data is not diagnostic output. */ }
+  const text = message + "\n" + serialized;
+  if (/\b503\b|\bUNAVAILABLE\b|no capacity available|overloaded|service unavailable/i.test(text)) return "overloaded";
+  if (/\b429\b|\bRESOURCE_EXHAUSTED\b|rate.?limit|quota exceeded|too many requests/i.test(text)) return "rate_limited";
+  return "unknown";
+}
+
 export interface AcpClient {
   ensureConnected(): Promise<void>;
   newSession(cwd: string): Promise<{ sessionId: string; configOptions: AcpConfigOption[] }>;
@@ -121,7 +138,7 @@ export class RpcAcpClient implements AcpClient {
         if (!pending) return;
         this.pending.delete(frame.id); if (pending.timer) clearInterval(pending.timer);
         // Never propagate remote error.message/data: they can contain prompts or credentials.
-        if (frame.error) pending.reject(new Error("ACP 请求失败（错误代码 " + frame.error.code + "）"));
+        if (frame.error) pending.reject(new AcpRpcError(frame.error.code, errorKind(frame.error.message, frame.error.data)));
         else pending.resolve(frame.result);
       }
     } catch { void this.forceReset("invalid_protocol").catch(() => {}); }

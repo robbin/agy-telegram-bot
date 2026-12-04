@@ -16,7 +16,8 @@ export class UiError extends Error {
   constructor(readonly code: UiErrorCode) { super(code); this.name = "UiError"; }
 }
 export type AttachmentErrorCode = "attachmentTooLarge" | "attachmentDownloadFailed";
-export type NoticeCode = "quietNotice" | "authNotice" | "cancelTimeoutNotice" | "resetNotice" | "answerLength";
+export type NoticeCode = "quietNotice" | "quietRecoveryNotice" | "authNotice" | "cancelTimeoutNotice" | "resetNotice" | "answerLength" |
+  "stallCancelOnly" | "stallExhausted" | "stallNoProgress" | "stallRecovering" | "stallContinuing" | "stallAborted";
 export type CardStatus = { code: "reset" | "ended" | "cancelled" | "closed" | "submitted" | "textSubmitted" | "questionCancelled" }
   | { code: "selected"; value: string };
 
@@ -72,6 +73,15 @@ const en = {
   approvalClosed: "Session closed; operation expired", questionClosed: "Session closed; question expired",
   questionCancelled: "Question canceled", answerSubmitted: "Answer submitted", textSubmitted: "Text answer submitted",
   quietNotice: "No new backend progress yet; it may still be thinking. It will not be interrupted automatically. Use /cancel to cancel.",
+  quietRecoveryNotice: "No new backend progress yet; it may still be thinking. Guarded stall recovery is enabled. Use /cancel to cancel.",
+  failedOverloaded: "Task interrupted: upstream model service overloaded (503). Try again later or use /model to switch models; partial output preserved.",
+  failedRateLimited: "Task interrupted: upstream model service rate limited (429). Try again later or use /model to switch models; partial output preserved.",
+  stallCancelOnly: "Upstream stream silent for over {seconds}s. Automatically canceling only; automatic continuation is disabled. Check the current state before continuing manually.",
+  stallExhausted: "Maximum automatic continuations reached ({attempt}/{max}). Automatically canceling and stopping. Check the current state before continuing manually.",
+  stallNoProgress: "No substantive progress after the last automatic continuation ({attempt}/{max}). Automatically canceling and stopping without another retry.",
+  stallRecovering: "Upstream stream silent for over {seconds}s. Automatically canceling and preparing continuation {attempt}/{max} after clean cancellation.",
+  stallContinuing: "Starting deduplicated automatic continuation {attempt}/{max}; completed actions must not be repeated.",
+  stallAborted: "Auto-recovery did not meet safe continuation conditions and was aborted. Check the current state and continue manually.",
   authNotice: 'Authentication required. Run "agy" or "agy acp --login" in your host terminal. Login links will not be forwarded.',
   cancelTimeoutNotice: "Cancellation timed out. The backend was forcibly reset. Send another message to restore the session.",
   resetNotice: 'Backend connection reset. Send another message to restore the session. For authentication issues, run "agy" or "agy acp --login" in your host terminal.',
@@ -117,6 +127,15 @@ const zh: Record<MessageKey, string> = {
   approvalCancelled: "已取消，操作已失效", questionCancelledStatus: "已取消，提问已失效", approvalClosed: "会话已关闭，操作已失效", questionClosed: "会话已关闭，提问已失效",
   questionCancelled: "已取消提问", answerSubmitted: "已提交回答", textSubmitted: "已提交文字回答",
   quietNotice: "后端暂时没有新进度，可能仍在思考；不会自动中断，可用 /cancel 取消。",
+  quietRecoveryNotice: "后端暂时没有新进度，可能仍在思考；已启用安全门控静默恢复，可用 /cancel 取消。",
+  failedOverloaded: "任务中断：上游模型服务过载（503）。可稍后重试或用 /model 切换模型；已保留部分输出。",
+  failedRateLimited: "任务中断：上游模型服务限流（429）。可稍后重试或用 /model 切换模型；已保留部分输出。",
+  stallCancelOnly: "上游流已静默超过 {seconds} 秒，正在自动取消；未启用自动续接。请核对当前状态后手动继续。",
+  stallExhausted: "已达最大自动续接次数（{attempt}/{max}），正在自动取消并停止。请核对当前状态后手动继续。",
+  stallNoProgress: "上次自动续接后无实质进展（{attempt}/{max}），正在自动取消并停止，不再重试。",
+  stallRecovering: "上游流已静默超过 {seconds} 秒，正在自动取消，干净取消后准备第 {attempt}/{max} 次续接。",
+  stallContinuing: "正在开始第 {attempt}/{max} 次去重自动续接，不得重复已完成的操作。",
+  stallAborted: "未满足安全续接条件，自动恢复已中止。请核对当前状态后手动继续。",
   authNotice: "需要登录：请在宿主机终端运行 agy 或 agy acp --login；不会转发登录链接。", cancelTimeoutNotice: "取消超时，已强制重置后端进程，发送下一条消息将自动恢复会话",
   resetNotice: "后端连接已重置，发送下一条消息将自动恢复会话；若认证失败，请在宿主机终端运行 agy 或 agy acp --login。", answerLength: "回答长度不符合表单要求，请重新输入。",
   processing: "处理中…", cancellingProgress: "正在取消…", waitingQuestion: "等待回答提问…", waitingApproval: "等待权限审批…", thinking: "思考中…",

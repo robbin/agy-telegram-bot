@@ -37,12 +37,16 @@ const envSchema = z.object({
   CANCEL_TIMEOUT_MS: z.coerce.number().int().positive().default(5000),
   STARTUP_TIMEOUT_MS: z.coerce.number().int().positive().default(90000),
   QUIET_NOTICE_MS: z.coerce.number().int().nonnegative().default(0),
+  STALL_RECOVERY_ENABLED: z.enum(["true", "false"]).default("false"),
+  STALL_TIMEOUT_SECONDS: z.string().regex(/^\d+$/).transform(Number).pipe(z.number().int().min(10).max(3600)).default(300),
+  STALL_MAX_RETRIES: z.string().regex(/^\d+$/).transform(Number).pipe(z.number().int().min(0).max(10)).default(3),
 });
 export interface Config {
   locale: LocalePreference;
   token: string; allowedIds: Set<number>; defaultCwd: string; stateFile: string;
   allowedCwdRoots: string[]; agyBinary: string; processPerSession: boolean;
   cancelTimeoutMs: number; startupTimeoutMs: number; quietNoticeMs: number;
+  stallRecoveryEnabled: boolean; stallTimeoutMs: number; stallMaxRetries: number;
 }
 export function loadConfig(env: NodeJS.ProcessEnv = process.env, home = homedir()): Config {
   const parsed = envSchema.safeParse(env);
@@ -62,5 +66,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, home = homedir(
     defaultCwd: validateCwd(defaultCwd, roots, stateFile, home), stateFile,
     allowedCwdRoots: roots, agyBinary: e.AGY_BINARY,
     processPerSession: e.AGY_PROCESS_PER_SESSION === "true", cancelTimeoutMs: e.CANCEL_TIMEOUT_MS,
-    startupTimeoutMs: e.STARTUP_TIMEOUT_MS, quietNoticeMs: e.QUIET_NOTICE_MS };
+    startupTimeoutMs: e.STARTUP_TIMEOUT_MS, quietNoticeMs: e.QUIET_NOTICE_MS,
+    stallRecoveryEnabled: e.STALL_RECOVERY_ENABLED === "true", stallTimeoutMs: e.STALL_TIMEOUT_SECONDS * 1000,
+    stallMaxRetries: e.STALL_MAX_RETRIES };
 }

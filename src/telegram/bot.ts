@@ -79,7 +79,7 @@ export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> &
     void job.finally(() => { if (questionJobs.get(q.token) === job) questionJobs.delete(q.token); });
   };
   const event = (e: BridgeEvent) => {
-    if (e.kind === "notice") { deliver(send(e.chatKey, tr(e.chatKey, e.code))); return; }
+    if (e.kind === "notice") { deliver(send(e.chatKey, tr(e.chatKey, e.code, e.values))); return; }
     if (e.kind === "approval") {
       deliver((async () => {
         const a = e.approval;
@@ -214,6 +214,7 @@ export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> &
   }));
   bot.command("resume", safe(async ctx => {
     const chatKey = key(ctx), cached = sessionMenus.get(chatKey);
+    manager.userInput(chatKey);
     const session = await manager.resolveSession(chatKey, argument(ctx), cached && cached.expires > Date.now() ? cached.sessions : []);
     await manager.resumeSession(chatKey, session); await reply(ctx, ct(ctx, "resumed") + "\n" + summary(chatKey));
   }));
@@ -236,6 +237,7 @@ export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> &
       const menu = sessionMenus.get(chatKey), session = menu?.sessions[Number(data.slice(2))];
       if (!menu || !session || menu.messageId !== messageId || menu.expires <= Date.now() || menu.version !== s.version) { await ack(ct(ctx, "sessionsExpired")); return; }
       if (s.turn) { await ack(ct(ctx, "cancelFirst")); return; }
+      manager.userInput(chatKey);
       sessionMenus.delete(chatKey); await ack(ct(ctx, "resuming"));
       await manager.resumeSession(chatKey, session); await reply(ctx, ct(ctx, "resumed") + "\n" + summary(chatKey)); return;
     }
@@ -243,6 +245,7 @@ export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> &
     if (!menu || !choice || menu.messageId !== messageId || menu.expires <= Date.now() || menu.version !== s.version || menu.sessionId !== s.state.activeSessionId) {
       await ack(ct(ctx, "menuExpired")); return;
     }
+    manager.userInput(chatKey);
     menus.delete(chatKey); await ack(ct(ctx, "setting"));
     await manager.setConfig(chatKey, choice.id, choice.value);
     await reply(ctx, ct(ctx, "configSet", { id: choice.id, value: choice.value, next: manager.snapshot(chatKey).turn ? ct(ctx, "nextTurn") : "" }));
@@ -259,6 +262,7 @@ export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> &
     if (!await manager.answerQuestionText(key(ctx), text)) await manager.prompt(key(ctx), text);
   }));
   const attachment = async (ctx: Context, source: AttachmentSource) => {
+    manager.userInput(key(ctx));
     const data = await downloadAttachment(config.token, source, {
       // grammy exposes legacy AbortSignal typings; Node 24 provides the same abort-listener contract.
       getFile: fileId => bot.api.getFile(fileId, usageAbort.signal as unknown as Parameters<typeof bot.api.getFile>[1]),

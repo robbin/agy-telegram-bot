@@ -133,6 +133,8 @@ test("pending questions suppress quiet notices and released forms restore observ
   assert.equal(h.events.filter(e => e.kind === "notice").length, 0);
   await h.manager.answerQuestionText("1", "answer");
   h.manager["watch"].tick();
+  assert.equal(h.events.filter(e => e.kind === "notice").length, 0);
+  now += 1000; h.manager["watch"].tick();
   assert.equal(h.events.filter(e => e.kind === "notice").length, 1);
   assert.equal(h.manager.snapshot("1").turn?.pendingQuestions.size, 0);
   assert.equal(responses(h, q.request.rpcId).length, 1);

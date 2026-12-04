@@ -84,7 +84,10 @@ if (mode.startsWith("usage-")) {
     const turn = turns.get(sessionId);
     if (!turn || turn.ignoreCancel) return;
     for (const timer of turn.timers) clearTimeout(timer);
-    for (const id of turn.ids) response(id, { stopReason: "cancelled" });
+    for (const id of turn.ids) {
+      if (mode === "cancel-error") send({ id, error: { code: -32603, message: "503 DO_NOT_ECHO" } });
+      else response(id, { stopReason: mode === "cancel-completed" ? "end_turn" : "cancelled" });
+    }
     turns.delete(sessionId);
     for (const [id, permission] of permissions) if (permission.sessionId === sessionId) permissions.delete(id);
   };
@@ -95,7 +98,7 @@ if (mode.startsWith("usage-")) {
       const question = questions.get(id);
       if (question) {
         questions.delete(id); trace.push({ method: "elicitation-response", result: frame.result });
-        if (question.finish) {
+        if (question.finish && mode !== "human-response-hold") {
           const turn = turns.get(question.sessionId);
           if (turn) {
             update(question.sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "question answered" } });
@@ -109,7 +112,7 @@ if (mode.startsWith("usage-")) {
       if (permission) {
         permissions.delete(id); trace.push({ method: "permission-response", result: frame.result });
         if (frame.result?.outcome?.outcome === "cancelled") stop(permission.sessionId);
-        else {
+        else if (mode !== "human-response-hold") {
           update(permission.sessionId, {
             sessionUpdate: "tool_call_update", toolCallId: "tool-" + id, title: null, status: "completed",
             content: [{ type: "diff", path: "/tmp/hello.txt", oldText: "", newText: "hi" }],
@@ -168,12 +171,18 @@ if (mode.startsWith("usage-")) {
       if (turn) { for (const promptId of turn.ids) response(promptId, { stopReason: "end_turn" }); turns.delete(params.sessionId); }
       response(id, {});
     }
+    else if (method === "test/error") send({ id, error: { code: -32603, message: params.message ?? "", data: params.data } });
     else if (method === "test/trace") response(id, trace);
     else if (method === "test/echo") response(id, { size: params.text?.length ?? 0 });
     else if (method === "test/env") response(id, { hasToken: !!process.env.TELEGRAM_BOT_TOKEN, hasIds: !!process.env.TELEGRAM_ALLOWED_USER_IDS });
     else if (method === "session/prompt") {
       const text = params.prompt.filter(block => block.type === "text").map(block => block.text).join("\n");
       if (text === "crash") { process.exit(9); }
+      if (text.startsWith("error:")) {
+        update(params.sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "partial safe output" } });
+        send({ id, error: { code: -32603, message: "unsafe remote body DO_NOT_ECHO https://upstream.invalid/private?token=SECRET",
+          data: { detail: text.slice(6), credential: "DO_NOT_ECHO" } } }); return;
+      }
       let turn = turns.get(params.sessionId);
       if (!turn) { turn = { ids: new Set(), timers: [], endAt: Date.now(), ignoreCancel: false }; turns.set(params.sessionId, turn); }
       for (const previous of turn.ids) { response(previous, { stopReason: "end_turn" }); turn.ids.delete(previous); }
@@ -201,6 +210,26 @@ if (mode.startsWith("usage-")) {
           } : { command: "echo ok", token: "secret" } },
           options: [{ optionId: "allow-once", name: "Allow", kind: "allow_once" }, { optionId: "deny-once", name: "Deny", kind: "reject_once" }],
         } }); return;
+      }
+      if (text.startsWith("[System Auto-Recovery]")) {
+        if (mode === "recovery-no-progress") {
+          update(params.sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: " \n\t" } });
+          update(params.sessionId, { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "thinking only" } }); return;
+        }
+        if (mode === "recovery-text" || mode === "recovery-tool") {
+          update(params.sessionId, mode === "recovery-text"
+            ? { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "remaining step done" } }
+            : { sessionUpdate: "tool_call_update", toolCallId: "recovered-tool", status: "completed" }); return;
+        }
+        if (mode === "recovery-error") {
+          turns.delete(params.sessionId);
+          send({ id, error: { code: -32603, message: "503 DO_NOT_ECHO" } }); return;
+        }
+        update(params.sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "recovered safely" } });
+        turns.delete(params.sessionId); response(id, { stopReason: "end_turn" }); return;
+      }
+      if (text === "tool-hold") {
+        update(params.sessionId, { sessionUpdate: "tool_call", toolCallId: "busy-tool", status: "in_progress" }); return;
       }
       if (text === "silent-hold") return;
       if (text === "hold" || text === "hang-cancel") {

@@ -6,6 +6,7 @@ import { StdioTransport } from "../src/acp/transport.js";
 import { RpcAcpClient } from "../src/acp/client.js";
 import { StateStore } from "../src/bridge/state-store.js";
 import { SessionManager, type BridgeEvent } from "../src/bridge/session-manager.js";
+import type { RecoveryOptions } from "../src/bridge/recovery.js";
 import type { JsonRpcMessage } from "../src/acp/types.js";
 export const fixture = fileURLToPath(new URL("./fixture-acp.mjs", import.meta.url));
 export const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
@@ -18,7 +19,7 @@ export function temp(t: TestContext): string {
   t.after(() => rmSync(path, { recursive: true, force: true }));
   return path;
 }
-export function setup(t: TestContext, options: { cancelTimeoutMs?: number; quietNoticeMs?: number; mode?: string } = {}) {
+export function setup(t: TestContext, options: { cancelTimeoutMs?: number; quietNoticeMs?: number; mode?: string } & RecoveryOptions = {}) {
   const root = mkdtempSync(resolve("tests", ".tmp-")), cwd = resolve(root, "work"), other = resolve(cwd, "other"), stateFile = resolve(root, "state", "state.json");
   mkdirSync(other, { recursive: true });
   const sent: JsonRpcMessage[] = [], received: JsonRpcMessage[] = [], events: BridgeEvent[] = [];
@@ -34,7 +35,9 @@ export function setup(t: TestContext, options: { cancelTimeoutMs?: number; quiet
     return transport;
   }, 2000);
   const store = new StateStore(stateFile);
-  const config = { defaultCwd: cwd, stateFile, allowedCwdRoots: [root], cancelTimeoutMs: options.cancelTimeoutMs ?? 5000, quietNoticeMs: options.quietNoticeMs ?? 0 };
+  const config = { defaultCwd: cwd, stateFile, allowedCwdRoots: [root], cancelTimeoutMs: options.cancelTimeoutMs ?? 5000, quietNoticeMs: options.quietNoticeMs ?? 0,
+    stallRecoveryEnabled: options.stallRecoveryEnabled, stallTimeoutMs: options.stallTimeoutMs,
+    stallMaxRetries: options.stallMaxRetries, stallBackoffBaseMs: options.stallBackoffBaseMs };
   const manager = new SessionManager(client, store, config);
   manager.onEvent(event => events.push(event));
   t.after(async () => { try { await manager.dispose(); } finally { rmSync(root, { recursive: true, force: true }); } });

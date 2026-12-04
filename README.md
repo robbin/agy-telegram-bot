@@ -111,6 +111,15 @@ All environment variables are documented in [`.env.example`](./.env.example):
 | `CANCEL_TIMEOUT_MS` | `5000` | Fallback timeout before forcibly resetting a wedged backend after `/cancel` |
 | `STARTUP_TIMEOUT_MS` | `90000` | Timeout for `initialize` and control RPC calls |
 | `QUIET_NOTICE_MS` | `0` | Optional observational notice (in ms) when no progress arrives during idle thinking; `0` disables it and never auto-cancels |
+| `STALL_RECOVERY_ENABLED` | `false` | Opt-in guarded recovery for upstream streaming silence (`true` / `false`) |
+| `STALL_TIMEOUT_SECONDS` | `300` | Silence threshold in seconds, integer 10–3600 |
+| `STALL_MAX_RETRIES` | `3` | Maximum automatic continuations, integer 0–10; `0` auto-cancels only |
+
+Upstream overload (503) and rate-limit (429) errors produce safe, localized notices suggesting a later retry or `/model` switch. Partial output is preserved; remote error bodies are never shown or logged, and failed user prompts are never automatically replayed.
+
+Guarded stall recovery is off by default: High / Extra High thinking can legitimately stay silent for a long time. When enabled, it only cancels a loaded, unsteered turn with exactly one pending prompt and no active tools, approvals or questions. Thoughts and tool activity reset the silence timer. After acknowledged cancellation, it waits 2s / 4s / 8s (exponential, capped at 60s) and sends a dedicated continuation instruction—not the original prompt—requiring verification of disk state and uncertain side effects before continuing. No substantive text or terminal tool progress after a continuation stops further retries, as does the retry limit. Session changes, new input and cancellation invalidate the chain (and suspend recovery for the current turn). Read-only queries and permission/question responses do not suspend recovery; completing a human response restarts the silence timer. Disconnect, shutdown or cancellation timeout also aborts the chain. Cancellation timeout retains the existing backend reset behavior.
+
+This is a best-effort safety instruction, not an exactly-once execution guarantee: the bridge sees ACP activity, not the upstream SSE connection or external side effects. Review state before manually retrying.
 
 ## Keep It Running
 
@@ -138,7 +147,7 @@ Create a user service unit under `~/.config/systemd/user/agy-telegram-bot.servic
 - Private chats only: group chats and non-allowlisted users are silently ignored.
 - No OS sandbox: the underlying `agy` agent runs with your local OS user permissions. State-file isolation prevents accidental self-modification of bridge state, not arbitrary host access—review tool permission prompts carefully before clicking Allow.
 - No login forwarding: authentication must be completed directly in your host terminal via `agy` or `agy acp --login`. Login URLs, tokens, and raw `stderr` are never forwarded to Telegram or printed to logs.
-- Out of scope: group/forum topics, audio/video transcription, URL/numeric/multi-field elicitation forms, and automatic stall-recovery replays.
+- Out of scope: group/forum topics, audio/video transcription, URL/numeric/multi-field elicitation forms, and automatic replay of original user prompts.
 
 ## Development & Testing
 

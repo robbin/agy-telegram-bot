@@ -2,11 +2,12 @@ import { localizeRedactions, type Locale } from "./i18n.js";
 
 // Closed schema: never accept arbitrary error strings, RPC bodies or stderr.
 export type LogEvent = "unauthorized_blocked" | "backend_reset" | "telegram_error" |
-  "startup_failed" | "started" | "stopped" | "state_invalid";
-export function log(event: LogEvent, fields: { pid?: number; count?: number } = {}): void {
+  "startup_failed" | "started" | "stopped" | "state_invalid" | "stall_detected" | "stall_recovery";
+export function log(event: LogEvent, fields: { pid?: number; count?: number; attempt?: number } = {}): void {
   console.log(JSON.stringify({ time: new Date().toISOString(), event,
     ...(event === "startup_failed" ? { hint: "请检查 .env、Node.js >=24 与 agy >=1.5.15；认证失败请在宿主机终端运行 agy 或 agy acp --login。" } : {}),
     ...(typeof fields.pid === "number" ? { pid: fields.pid } : {}),
+    ...(typeof fields.attempt === "number" ? { attempt: fields.attempt } : {}),
     ...(typeof fields.count === "number" ? { count: fields.count } : {}) }));
 }
 
