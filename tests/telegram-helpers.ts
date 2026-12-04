@@ -15,24 +15,40 @@ const botInfo: Bot["botInfo"] = { id: 42, is_bot: true, first_name: "fixture", u
   can_read_all_group_messages: false, supports_inline_queries: false, can_connect_to_business: false, has_main_web_app: false,
   has_topics_enabled: false, allows_users_to_create_topics: false, supports_guest_queries: false,
   needs_inline_query_location: false, has_topic_sidebar: false, can_manage_bots: false, supports_join_request_queries: false };
-export function mockTelegram(t: TestContext, services: BotServices = {}, mode = "phase2", options: { sessionInstructions?: boolean; messageBatchMs?: number; albumDebounceMs?: number; locale?: LocalePreference; languageCode?: string; allowedIds?: number[]; asyncOutput?: AsyncOutputOptions } & RecoveryOptions = {}) {
+export interface TelegramCall { method: string; payload: Record<string, unknown> }
+export interface TelegramMockOptions {
+  hasTopicsEnabled?: boolean;
+  allowsUsersToCreateTopics?: boolean;
+  // Return undefined to use the default response; throw to inject a failure.
+  api?: (method: string, payload: Record<string, unknown>) => unknown | Promise<unknown>;
+}
+export function mockTelegram(t: TestContext, services: BotServices = {}, mode = "phase2", options: TelegramMockOptions & { sessionInstructions?: boolean; messageBatchMs?: number; albumDebounceMs?: number; locale?: LocalePreference; languageCode?: string; allowedIds?: number[]; asyncOutput?: AsyncOutputOptions } & RecoveryOptions = {}) {
   const h = setup(t, { mode, ...options });
   const ui = createTelegramBot({ token: TEST_TOKEN, allowedIds: new Set(options.allowedIds ?? [1]), agyBinary: "offline-agy", locale: options.locale, messageBatchMs: options.messageBatchMs, albumDebounceMs: options.albumDebounceMs }, h.manager,
     () => ({ version: "1.5.22", pid: h.client.pid, connected: h.client.connected }), {
       fetch: async () => { throw new Error("offline test: fetch not mocked"); },
       queryUsage: async () => { throw new Error("offline test: usage not mocked"); }, ...services,
     });
-  const calls: Array<{ method: string; payload: Record<string, unknown> }> = [];
+  const calls: TelegramCall[] = [];
   const files = new Map<string, TelegramFile>();
   let next = 100, updateId = 1;
   let languageCode: string | undefined = options.languageCode ?? "zh";
-  ui.bot.botInfo = botInfo;
+  const info = { ...botInfo, has_topics_enabled: options.hasTopicsEnabled ?? false,
+    allows_users_to_create_topics: options.allowsUsersToCreateTopics ?? false };
+  ui.bot.botInfo = info;
+  let nextTopic = 1000;
   ui.bot.api.config.use(async (_prev, method, payload) => {
     const record = payload as unknown as Record<string, unknown>;
     // Copy mutable inline keyboards so assertions see what was actually sent.
     calls.push({ method, payload: structuredClone(record) });
+    const intercepted = await options.api?.(method, record);
+    if (intercepted !== undefined) return { ok: true, result: intercepted } as Awaited<ReturnType<typeof _prev>>;
     let result: unknown = true;
-    if (method === "sendMessage") result = { message_id: next++, date: 0, chat: { id: 1, type: "private" }, text: record.text };
+    if (method === "getMe") result = { ...info };
+    if (method === "createForumTopic") result = { message_thread_id: nextTopic++, name: record.name, icon_color: 0 };
+    if (method === "editForumTopic" || method === "deleteForumTopic") result = true;
+    if (method === "sendMessage") result = { message_id: next++, date: 0, chat: { id: Number(record.chat_id), type: "private" },
+      ...(record.message_thread_id === undefined ? {} : { message_thread_id: record.message_thread_id, is_topic_message: true }), text: record.text };
     if (method === "getFile") {
       result = files.get(String(record.file_id));
       if (!result) throw new Error("https://api.telegram.org/file/bot" + TEST_TOKEN + "/private");
@@ -40,30 +56,31 @@ export function mockTelegram(t: TestContext, services: BotServices = {}, mode = 
     return { ok: true, result } as Awaited<ReturnType<typeof _prev>>;
   });
   t.after(() => ui.dispose());
-  const media = (body: Record<string, unknown>, user = 1, type = "private") => ui.bot.handleUpdate({
+  const topic = (threadId?: number) => threadId === undefined ? {} : { message_thread_id: threadId, is_topic_message: true };
+  const media = (body: Record<string, unknown>, user = 1, type = "private", threadId?: number) => ui.bot.handleUpdate({
     update_id: updateId++, message: { message_id: updateId, date: 0, chat: { id: user, type },
-      from: { id: user, is_bot: false, first_name: "test", language_code: languageCode }, ...body },
+      from: { id: user, is_bot: false, first_name: "test", language_code: languageCode }, ...body, ...topic(threadId) },
   } as Update);
-  const message = (text: string, user = 1, type = "private") => media({ text,
+  const message = (text: string, user = 1, type = "private", threadId?: number) => media({ text,
     entities: text.startsWith("/") ? [{ type: "bot_command", offset: 0, length: text.split(/\s/)[0]!.length }] : [],
-  }, user, type);
-  const callback = (data: string, messageId: number, user = 1, callbackId?: string) => ui.bot.handleUpdate({
+  }, user, type, threadId);
+  const callback = (data: string, messageId: number, user = 1, callbackId?: string, threadId?: number) => ui.bot.handleUpdate({
     update_id: updateId++, callback_query: { id: callbackId ?? String(updateId), chat_instance: "test",
       from: { id: user, is_bot: false, first_name: "test", language_code: languageCode }, data,
-      message: { message_id: messageId, date: 0, chat: { id: user, type: "private" }, text: "menu" } },
+      message: { message_id: messageId, date: 0, chat: { id: user, type: "private" }, text: "menu", ...topic(threadId) } },
   } as Update);
   return { ...h, ui, calls, files, setLanguage: (value?: string) => { languageCode = value; }, media, message, callback, lastId: () => next - 1 };
 }
 let requestId = 0;
-export async function emitUpdate(h: ReturnType<typeof setup>, update: SessionUpdate): Promise<void> {
-  const id = "update-" + (++requestId), sessionId = h.manager.snapshot("1").state.activeSessionId!;
+export async function emitUpdate(h: ReturnType<typeof setup>, update: SessionUpdate, chatKey = "1"): Promise<void> {
+  const id = "update-" + (++requestId), sessionId = h.manager.snapshot(chatKey).state.activeSessionId!;
   await h.transports.at(-1)!.send({ jsonrpc: "2.0", id, method: "test/update", params: { sessionId, update } });
   await until(() => h.received.some(frame => frame.id === id));
 }
-export async function elicit(h: ReturnType<typeof setup>, params: Record<string, unknown> = {}): Promise<string> {
+export async function elicit(h: ReturnType<typeof setup>, params: Record<string, unknown> = {}, chatKey = "1"): Promise<string> {
   const id = "request-" + (++requestId), rpcId = "question-injected-" + requestId;
   await h.transports.at(-1)!.send({ jsonrpc: "2.0", id, method: "test/elicitation", params: {
-    sessionId: h.manager.snapshot("1").state.activeSessionId ?? "none", rpcId, ...params,
+    sessionId: h.manager.snapshot(chatKey).state.activeSessionId ?? "none", rpcId, ...params,
   } });
   await until(() => h.received.some(frame => frame.id === id));
   return rpcId;

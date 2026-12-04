@@ -1,22 +1,24 @@
 import { InputFile, type Api } from "grammy";
 import type { OutboundFile } from "../bridge/outbound-files.js";
 import { telegramError, telegramRetry } from "./formatter.js";
+import { isThreadNotFoundError, parseChatKey, threadOption } from "./topics.js";
 
 export async function sendOutboundFile(api: Pick<Api, "sendPhoto" | "sendAudio" | "sendDocument">,
   chatKey: string, file: OutboundFile): Promise<void> {
-  const options = file.caption ? { caption: file.caption } : undefined;
+  const { chatId, threadId } = parseChatKey(chatKey);
+  const options = { ...threadOption(threadId), ...(file.caption ? { caption: file.caption } : {}) };
   const input = () => new InputFile(file.data, file.filename);
   if (file.kind !== "document") {
     try {
       await telegramRetry(async () => {
-        if (file.kind === "photo") await api.sendPhoto(chatKey, input(), options);
-        else await api.sendAudio(chatKey, input(), options);
+        if (file.kind === "photo") await api.sendPhoto(chatId, input(), options);
+        else await api.sendAudio(chatId, input(), options);
       });
       return;
     } catch (error) {
-      if (telegramError(error).error_code !== 400) throw error;
+      if (isThreadNotFoundError(error) || telegramError(error).error_code !== 400) throw error;
     }
   }
   // Telegram may reject otherwise valid images/audio; retain the original bytes as a document.
-  await telegramRetry(() => api.sendDocument(chatKey, input(), options));
+  await telegramRetry(() => api.sendDocument(chatId, input(), options));
 }

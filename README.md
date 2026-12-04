@@ -86,7 +86,8 @@ For local development without building first, use `pnpm dev`.
 | `/resume` | `<number or ID>` | Resume a session by list index or full/prefix session ID |
 | `/cancel` | | Cancel the currently running task |
 | `/cwd` | `[path]` | View or change the default working directory for future `/new` sessions |
-| `/status` | | View CLI version, ACP status, active session, model/effort/mode, task state, and context usage |
+| `/status` | | View CLI/ACP/session status, context usage, Threaded Mode status and current thread |
+| `/topic` | `[new/rename] <name>` or `delete [force]` | Create, rename or delete a private topic; no arguments shows usage and mode status |
 | `/compact` | `[instructions]` | Pass `/compact` to the active session to compact context |
 | `/usage` | | Query Antigravity plan quota windows via `agy -p /usage --output-format json` |
 | `/send` | `<path> [\| caption]` | Fetch a local file or media (up to 50MB); read-only, including during a running turn |
@@ -100,6 +101,21 @@ Additional notes:
 - Native command matching is case-insensitive: `/SWARM build` is forwarded as `/swarm build` when `swarm` is advertised. A suffix matching this bot’s `@bot_username` is removed; subsequent spaces and multiline arguments (for example `/teamwork\nreview the changes`) are preserved. Unknown commands are rejected, and bridge commands are never forwarded; `/compact` remains available independently.
 - Multi-agent and parallel-tool progress stays in one plain-text, edited placeholder: the latest three active tasks plus an overflow count, deduplicated collaboration/completion/failure/cancellation counts, and a sanitized last-finished title during silent gaps. After 15 seconds, elapsed time advances in 15-second buckets without extra heartbeat messages. Approval, question, cancellation and steering states retain their existing wording; background sub-agent results still arrive automatically after the main turn.
 - Photos and `PNG`/`JPEG`/`WebP`/`GIF` documents up to 10MB are sent as image blocks; other files up to 10MB are saved with `0600` permissions under `<activeSessionCwd>/.telegram-uploads/` and referenced in the prompt. Each batch has a 10MB raw inline-image budget: additional images are saved there as files with safe extensions and prompt metadata, keeping base64 RPC frames below the unchanged 16MB limit without dropping images.
+
+## Private Topics (Threaded Mode)
+
+In `@BotFather`, select your bot and enable **Threaded Mode** in its settings. No new environment variable or state migration is needed. Without it, messages keep the existing `<chatId>` route and behavior. With it, a private message's positive `message_thread_id` selects `<chatId>:<threadId>`; messages without a thread ID still use the main chat. `state.json` stays at version 1.
+
+- Each topic has independent `/cwd`, ACP session (`/new`, `/resume`), model/effort/mode preferences, input batches, serial output queues, inline menus, approvals/questions, progress and async output. A session cannot be bound to another chat/topic, including after a restart.
+- A new topic initially copies only the main chat's locale and preferred model/effort/mode. Its default directory is always the global `DEFAULT_CWD`, not the main chat's changed `/cwd`. It never copies an active session or pending instructions. Subsequent changes are independent; normal automatic language detection still follows Telegram's language setting.
+- `/topic` shows usage, mode status and the current thread. `/topic <name>` or `/topic new <name>` creates a topic; `/topic rename <new name>` renames the current topic (not the main chat). `new`, `rename` and `delete` are case-insensitive reserved subcommands. Names must be 1–128 Unicode code points after control-character cleanup.
+- `/topic delete` deletes the current topic only when idle; `/topic delete force` also cancels its running task after Telegram confirms deletion. The main chat cannot be deleted. Extra arguments are rejected. Telegram deletion happens first: an ordinary API failure (such as refusal to delete the last remaining topic) preserves the task, ACP session and local state. A missing/deleted-topic response still triggers local cleanup.
+- After confirmed deletion, pending input/output and menus are discarded, the loaded ACP session is closed, and its runtime and `state.json` entry are removed. There is no confirmation message in the deleted topic or main chat. Empty-topic deletion creates no state file. This releases the session binding for `/resume` elsewhere; it does not delete workspace files or ACP history. If state removal cannot be persisted, `state_invalid` is logged and the stale binding may still block resume until the state issue is resolved.
+- If the cached bot information says topics are disabled, create/rename/delete refreshes `getMe` once, so enabling Threaded Mode in BotFather takes effect without restarting. `/status` shows the cached mode status and current thread.
+- Creation posts a short welcome in the new topic and a confirmation at the command's original location, without opening an ACP session. Each new session independently receives the channel protocol and global `BOT.md` once on its first ordinary message. Topic lifecycle service messages are silently ignored without creating state records.
+- If Telegram reports a deleted/missing topic, delivery stops and logs `topic_not_found`: no main-chat fallback, no photo/audio document fallback, no remaining files or error notices. The affected progress renderer stops editing and typing.
+
+This remains private-chat-only; group/supergroup forum topics are not supported. Directory settings are independent, not filesystem sandboxes: topics initially share the global directory unless you change their `/cwd`.
 
 ## Replies, Forwards & Batching
 
@@ -131,7 +147,7 @@ Optionally maintain `<DEFAULT_CWD>/BOT.md` (by default `~/.agy-telegram-bot/BOT.
 
 Explicit `/resume` and existing sessions restored from older state files do not receive an injection. Native slash commands, `/compact` and `[System Auto-Recovery]` continuations are never prefixed; if they come first, injection remains pending until the first ordinary user message. A disconnect or restart before that message preserves the pending flag; once dispatched, later turns, steering and automatic reconnects do not inject again. If persisting the consumed flag fails, `state_invalid` is logged and the current process still avoids reinjection, but a restart from stale disk state can inject again.
 
-Outbound files must be nonempty and at most 50MB. PNG/JPEG/WebP up to 10MB use photos (larger images use documents); MP3/M4A/OGG/WAV/FLAC/AAC use audio; all other formats, including GIF/SVG/PDF, use documents. Telegram 400 errors for photo/audio automatically fall back to a document once. Captions are plain text, limited to 1024 characters.
+Outbound files must be nonempty and at most 50MB. PNG/JPEG/WebP up to 10MB use photos (larger images use documents); MP3/M4A/OGG/WAV/FLAC/AAC use audio; all other formats, including GIF/SVG/PDF, use documents. Telegram 400 errors for photo/audio automatically fall back to a document once, except deleted/missing-topic errors, which stop delivery. Captions are plain text, limited to 1024 characters.
 
 Manual, turn-completion and background async deliveries all enforce `ALLOWED_CWD_ROOTS` after symlink resolution, isolate the bridge state file and its temporary files, and block sensitive credential/config directories, dotenv files (except example/sample/template files), private keys, certificates and known credential filenames. Files are validated and read from an opened descriptor; Telegram receives only an in-memory buffer, never a host path. Failures show only a sanitized basename and category; logs contain neither filenames nor paths. This denylist is defense in depth, not content scanning or an OS sandbox; keep allowed roots narrow.
 
@@ -233,7 +249,7 @@ The template restarts on failure after 10 seconds, allows 15 seconds to stop, an
 - Private chats only: group chats and non-allowlisted users are silently ignored.
 - No OS sandbox: the underlying `agy` agent runs with your local OS user permissions. State-file isolation prevents accidental self-modification of bridge state, not arbitrary host access—review tool permission prompts carefully before clicking Allow.
 - No login forwarding: authentication must be completed directly in your host terminal via `agy` or `agy acp --login`. Login URLs, tokens, and raw `stderr` are never forwarded to Telegram or printed to logs.
-- Out of scope: group/forum topics, audio/video transcription, URL/numeric/multi-field elicitation forms, and automatic replay of original user prompts.
+- Out of scope: groups and group forum topics, audio/video transcription, URL/numeric/multi-field elicitation forms, and automatic replay of original user prompts.
 
 ## Development & Testing
 

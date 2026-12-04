@@ -1,7 +1,7 @@
 import { localizeRedactions, type Locale } from "./i18n.js";
 
 // Closed schema: never accept arbitrary error strings, RPC bodies or stderr.
-export type LogEvent = "unauthorized_blocked" | "outbound_file_blocked" | "bot_instructions_skipped" | "backend_reset" | "telegram_error" |
+export type LogEvent = "unauthorized_blocked" | "outbound_file_blocked" | "topic_not_found" | "bot_instructions_skipped" | "backend_reset" | "telegram_error" |
   "startup_failed" | "started" | "stopped" | "state_invalid" | "stall_detected" | "stall_recovery";
 export function log(event: LogEvent, fields: { pid?: number; count?: number; attempt?: number } = {}): void {
   console.log(JSON.stringify({ time: new Date().toISOString(), event,

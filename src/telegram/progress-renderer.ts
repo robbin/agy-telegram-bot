@@ -3,6 +3,7 @@ import { extractOutboundFiles, type OutboundFileRequest } from "../bridge/outbou
 import { turnText, type ActiveTurn, type TurnOutcome } from "../bridge/turn-tracker.js";
 import { sendFormatted, splitText, renderTables, telegramError, telegramRetry } from "./formatter.js";
 import { t, type Locale } from "../i18n.js";
+import { isThreadNotFoundError } from "./topics.js";
 export interface ProgressPort {
   send(text: string, parseMode?: "HTML"): Promise<number>;
   edit(messageId: number, text: string, parseMode?: "HTML"): Promise<void>;
@@ -18,11 +19,21 @@ export class ProgressRenderer {
   private flushing = false;
   private typingInFlight = false;
   private ended = false;
+  private terminated = false;
+  private handleError(error: unknown): void {
+    if (this.terminated) return;
+    if (isThreadNotFoundError(error)) {
+      if (!this.terminated) log("topic_not_found");
+      this.terminated = true; this.ended = true;
+      if (this.timer) clearInterval(this.timer);
+      if (this.typingTimer) clearInterval(this.typingTimer);
+    } else log("telegram_error");
+  }
   constructor(private port: ProgressPort, private turn: ActiveTurn, intervalMs = 1500,
     private language: Locale | (() => Locale) = "en", typingIntervalMs = 4000, private now: () => number = Date.now) {
     this.work = this.render(t(this.locale(), "processing"), false)
       .then(() => { this.sendTyping(); })
-      .catch(() => { log("telegram_error"); });
+      .catch(error => this.handleError(error));
     this.timer = setInterval(() => this.flush(), intervalMs);
     this.timer.unref();
     if (this.port.typing && typingIntervalMs > 0) {
@@ -34,13 +45,15 @@ export class ProgressRenderer {
   private sendTyping(): void {
     if (!this.port.typing || this.ended || this.typingInFlight || this.turn.pendingQuestions.size || this.turn.pendingApprovals.size) return;
     this.typingInFlight = true;
-    void this.port.typing().catch(() => {}).finally(() => { this.typingInFlight = false; });
+    void this.port.typing().catch(error => { if (isThreadNotFoundError(error)) this.handleError(error); })
+      .finally(() => { this.typingInFlight = false; });
   }
   update(turn: ActiveTurn): void { this.turn = turn; }
   flush(): void {
     if (this.ended || this.flushing) return;
     this.flushing = true;
     this.work = this.work.then(async () => {
+      if (this.terminated) return;
       const turn = this.turn, locale = this.locale();
       const tools = [...turn.activeTools.values()].slice(-3).map(tool => t(locale, tool.category === "agent" ? "agentProgress" : "toolProgress", {
         title: redact(tool.title, locale).slice(0, 100) || t(locale, "tool"),
@@ -65,10 +78,10 @@ export class ProgressRenderer {
       const steer = turn.steerCount ? t(locale, "steerProgress", { count: turn.steerCount }) : "";
       // Partial Markdown is deliberately rendered as plain text.
       await this.render(status + steer + "\n\n" + extractOutboundFiles(turnText(turn)).text.slice(-3200), false);
-    }).catch(() => { log("telegram_error"); }).finally(() => { this.flushing = false; });
+    }).catch(error => this.handleError(error)).finally(() => { this.flushing = false; });
   }
   private async render(text: string, formatted: boolean): Promise<void> {
-    if (text === this.previous && this.messageId !== undefined) return;
+    if (this.terminated || (text === this.previous && this.messageId !== undefined)) return;
     const send = async (body: string, mode?: "HTML") => {
       if (this.messageId === undefined) this.messageId = await this.port.send(body, mode);
       else {
@@ -93,6 +106,7 @@ export class ProgressRenderer {
     if (this.timer) clearInterval(this.timer);
     if (this.typingTimer) clearInterval(this.typingTimer);
     this.work = this.work.then(async () => {
+      if (this.terminated) return;
       const text = turnText(turn);
       const outbound = outcome === "completed" ? extractOutboundFiles(text) : undefined;
       const locale = this.locale(), status = t(locale, outcome === "failed" && turn.failureKind === "overloaded" ? "failedOverloaded" :
@@ -103,13 +117,18 @@ export class ProgressRenderer {
       if (chunks.length === 1 && chunks[0]!.length <= 3800) await this.render(chunks[0]!, true);
       else {
         await this.render(t(locale, "progressSummary", { status, seconds: Math.max(0, Math.round((this.now() - turn.startedAt) / 1000)), chunks: chunks.length }), false);
-        for (const chunk of chunks) await sendFormatted(chunk, (body, mode) => this.port.send(body, mode));
+        for (const chunk of chunks) {
+          if (this.terminated) return;
+          await sendFormatted(chunk, (body, mode) => this.port.send(body, mode));
+        }
       }
-      if (outbound && (outbound.requests.length || outbound.truncated)) await this.port.sendFiles?.(outbound.requests, outbound.truncated);
-    }).catch(() => { log("telegram_error"); });
+      if (!this.terminated && outbound && (outbound.requests.length || outbound.truncated)) await this.port.sendFiles?.(outbound.requests, outbound.truncated);
+    }).catch(error => this.handleError(error));
     return this.work;
   }
-  async dispose(): Promise<void> {
+  async dispose(discard = false): Promise<void> {
+    // Topic deletion must also discard already-queued renders/final output.
+    if (discard) this.terminated = true;
     this.ended = true;
     if (this.timer) clearInterval(this.timer);
     if (this.typingTimer) clearInterval(this.typingTimer);

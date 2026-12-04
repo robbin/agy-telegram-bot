@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { parentChatKey } from "../telegram/topics.js";
 import { AcpRpcError, type AcpClient, type AcpConfigOption } from "../acp/client.js";
 import type { ContextUsage, ElicitationRequest, ElicitationResult, PermissionRequest, PromptContentBlock, SessionInfo, SessionUpdate } from "../acp/types.js";
 import { Watch } from "../acp/watch.js";
@@ -38,7 +39,7 @@ export interface InboundBatch {
 }
 export interface AvailableCommand { name: string; description?: string }
 const RESERVED_COMMANDS = new Set([
-  "help", "new", "cancel", "cwd", "status", "model", "effort", "mode", "sessions", "resume", "usage", "send", "commands",
+  "help", "new", "cancel", "cwd", "status", "model", "effort", "mode", "sessions", "resume", "usage", "send", "commands", "topic",
 ]);
 interface Runtime {
   state: ChatState; loaded: boolean; options: AcpConfigOption[]; version: number; tracker: TurnTracker;
@@ -61,6 +62,7 @@ export class SessionManager {
   private approvals = new Map<string, PendingApproval>();
   private questions = new Map<string, PendingQuestion>();
   private openingSessions = 0;
+  private resumingSessions = new Map<string, string>();
   private earlyMetadata = new Map<string, Map<string, SessionUpdate>>();
   private listeners = new Set<(event: BridgeEvent) => void>();
   private unsubscribes: Array<() => void>;
@@ -145,7 +147,16 @@ export class SessionManager {
   private runtime(chatKey: string): Runtime {
     let r = this.runtimes.get(chatKey);
     if (!r) {
-      const state = this.store.get(chatKey) ?? { defaultCwd: this.config.defaultCwd, updatedAt: new Date().toISOString() };
+      let state = this.store.get(chatKey);
+      if (!state) {
+        state = { defaultCwd: this.config.defaultCwd, updatedAt: new Date().toISOString() };
+        const parentKey = parentChatKey(chatKey);
+        const parent = parentKey ? this.runtimes.get(parentKey)?.state ?? this.store.get(parentKey) : undefined;
+        if (parent) for (const field of ["locale", "preferredModel", "preferredEffort", "preferredMode"] as const) {
+          // Copy only initial preferences, never session ownership or cwd.
+          Object.assign(state, parent[field] !== undefined ? { [field]: parent[field] } : {});
+        }
+      }
       r = { state, loaded: false, options: [], version: 0, availableCommands: new Map(), commandsReady: false, commandsWaiters: new Set(), tracker: new TurnTracker((turn, start) => {
         if (start) this.watch.track(turn.sessionId);
         this.emit({ kind: start ? "turn-start" : "turn-update", chatKey, turn });
@@ -246,18 +257,28 @@ export class SessionManager {
   ensureSession(chatKey: string): Promise<void> { return this.control(chatKey, () => this.ensure(this.runtime(chatKey), chatKey)); }
   private async ensure(r: Runtime, chatKey: string): Promise<void> {
     await this.client.ensureConnected();
+    if (r.state.activeSessionId && this.isSessionInUse(chatKey, r.state.activeSessionId))
+      throw new UiError(UiErrorCode.SessionInUse);
     if (r.loaded) return;
     const cwd = this.cwd(r.state.activeSessionCwd ?? r.state.defaultCwd);
     await this.openSession(chatKey, r, cwd, r.state.activeSessionId);
   }
   private async openSession(chatKey: string, r: Runtime, cwd: string, sessionId?: string): Promise<void> {
+    // Reserve synchronously before the RPC await: different chat queues may resume concurrently.
+    if (sessionId) {
+      if (this.isSessionInUse(chatKey, sessionId)) throw new UiError(UiErrorCode.SessionInUse);
+      this.resumingSessions.set(sessionId, chatKey);
+    }
     this.asyncOutput.resetSession(chatKey);
     r.loaded = false;
     this.clearMetadata(r); this.openingSessions++;
     try {
       const session = sessionId ? await this.client.resumeSession(sessionId, cwd) : await this.client.newSession(cwd);
       await this.adopt(chatKey, r, session, cwd, !sessionId);
-    } finally { this.openingSessions--; if (!this.openingSessions) this.earlyMetadata.clear(); }
+    } finally {
+      if (sessionId) this.resumingSessions.delete(sessionId);
+      this.openingSessions--; if (!this.openingSessions) this.earlyMetadata.clear();
+    }
   }
   private async adopt(chatKey: string, r: Runtime, session: { sessionId: string; configOptions: AcpConfigOption[] }, cwd: string, isNew: boolean): Promise<void> {
     r.state.activeSessionId = session.sessionId; r.state.activeSessionCwd = cwd;
@@ -409,6 +430,28 @@ export class SessionManager {
       await this.openSession(chatKey, r, cwd);
     });
   }
+  deleteChat(chatKey: string, force = false): Promise<void> {
+    this.userInput(chatKey);
+    return this.control(chatKey, async () => {
+      const r = this.runtimes.get(chatKey);
+      if (r) {
+        if (r.tracker.activeTurn && !force) throw new UiError(UiErrorCode.TaskRunning);
+        this.recovery.invalidate(chatKey, r.state.activeSessionId, true);
+        if (r.tracker.activeTurn) await this.cancelRuntime(chatKey, r);
+        this.asyncOutput.resetSession(chatKey); // Discard, never flush to a deleted topic.
+        const wasLoaded = r.loaded, activeSessionId = r.state.activeSessionId;
+        r.loaded = false;
+        this.invalidateApprovals(chatKey, { code: "closed" });
+        this.invalidateQuestions(chatKey, { code: "closed" });
+        this.clearMetadata(r);
+        if (activeSessionId && wasLoaded) {
+          try { await this.client.closeSession(activeSessionId); } catch { /* idempotent */ }
+        }
+        this.runtimes.delete(chatKey);
+      } else this.asyncOutput.resetSession(chatKey);
+      try { this.store.delete(chatKey); } catch { log("state_invalid"); }
+    });
+  }
   private async closeCurrent(chatKey: string, r: Runtime): Promise<void> {
     this.asyncOutput.flush(chatKey);
     this.asyncOutput.resetSession(chatKey);
@@ -424,13 +467,19 @@ export class SessionManager {
     delete r.state.activeSessionId; delete r.state.activeSessionCwd; delete r.state.sessionInstructionsPending;
     this.save(chatKey, r);
   }
+  private isSessionInUse(chatKey: string, sessionId: string): boolean {
+    const resuming = this.resumingSessions.get(sessionId);
+    return (resuming !== undefined && resuming !== chatKey) ||
+      [...this.runtimes].some(([key, other]) => key !== chatKey && other.state.activeSessionId === sessionId) ||
+      this.store.entries().some(([key, state]) => key !== chatKey && state.activeSessionId === sessionId);
+  }
   resumeSession(chatKey: string, session: SessionInfo): Promise<void> {
     this.userInput(chatKey);
     return this.control(chatKey, async () => {
       const r = this.runtime(chatKey);
       if (r.tracker.activeTurn) throw new UiError(UiErrorCode.ResumeWhileRunning);
       // A session must not be simultaneously owned by two chats.
-      if ([...this.runtimes].some(([key, other]) => key !== chatKey && other.state.activeSessionId === session.sessionId))
+      if (this.isSessionInUse(chatKey, session.sessionId))
         throw new UiError(UiErrorCode.SessionInUse);
       const cwd = this.cwd(session.cwd ?? r.state.defaultCwd);
       await this.client.ensureConnected(); await this.closeCurrent(chatKey, r);

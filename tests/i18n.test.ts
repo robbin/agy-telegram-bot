@@ -66,7 +66,7 @@ test("dictionaries cover all keys, matching placeholders and all structured erro
     }
     assert.equal(formatUiError("https://secret.invalid/token" as UiErrorCode, locale), text(locale, "genericError"));
     assert.ok(text(locale, "genericError").includes(locale === "zh" ? "请在宿主机终端运行 agy 或 agy acp --login" : 'run "agy" or "agy acp --login" in your host terminal'));
-    assert.equal(commands(locale).length, 14);
+    assert.equal(commands(locale).length, 15);
     assert.ok(commands(locale).some(c => c.command === "commands"));
     for (const key of ["nativeCommandsTitle", "nativeCommandsEmpty", "agentProgress", "moreToolsProgress", "lastFinishedProgress",
       "agentsSummary", "completedToolsSummary", "failedToolsSummary", "cancelledToolsSummary", "elapsedProgress"] as const)

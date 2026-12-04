@@ -1,5 +1,6 @@
 import { Bot, InlineKeyboard, type Context } from "grammy";
 import { basename } from "node:path";
+import { chatKeyFromContext, encodeChatKey, isThreadNotFoundError, isTopicServiceMessage, parseChatKey, sanitizeTopicName, threadOption } from "./topics.js";
 import type { Config } from "../config.js";
 import type { SessionInfo } from "../acp/types.js";
 import type { SessionManager, PendingApproval, PendingQuestion, BridgeEvent } from "../bridge/session-manager.js";
@@ -25,13 +26,22 @@ interface Menu {
 }
 interface SessionMenu { messageId: number; expires: number; sessions: SessionInfo[]; version: number }
 const MENU_TTL = 10 * 60 * 1000;
+class DeletedTopicError extends Error {}
 export interface BotServices { fetch?: typeof globalThis.fetch; queryUsage?: typeof queryUsage }
 export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> & Partial<Pick<Config, "agyBinary" | "locale" | "messageBatchMs" | "albumDebounceMs">>, manager: SessionManager,
   backend: () => { version: string; pid?: number; connected: boolean }, services: BotServices = {}) {
   const bot = new Bot(config.token);
   const menus = new Map<string, Menu>();
   const sessionMenus = new Map<string, SessionMenu>();
-  const renderers = new Map<string, ProgressRenderer>();
+  const renderers = new Map<string, { chatKey: string; renderer: ProgressRenderer }>();
+  // Tombstones suppress late updates, queued output and cancellation cards after confirmed deletion.
+  const deletedTopics = new Set<string>();
+  const assertTopicOpen = (chatKey: string) => {
+    if (deletedTopics.has(chatKey)) throw new DeletedTopicError();
+  };
+  const deliveryError = (error: unknown) => {
+    if (!(error instanceof DeletedTopicError)) log(isThreadNotFoundError(error) ? "topic_not_found" : "telegram_error");
+  };
   const questionJobs = new Map<string, Promise<void>>();
   const questionViews = new WeakMap<PendingQuestion, string>();
   const usageAbort = new AbortController();
@@ -39,27 +49,53 @@ export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> &
   const deliveries = new Set<Promise<unknown>>();
   const outputJobs = new Map<string, Promise<unknown>>();
   const ordered = <T>(chatKey: string, action: () => Promise<T>): Promise<T> => {
-    const job = (outputJobs.get(chatKey) ?? Promise.resolve()).catch(() => {}).then(action);
+    const job = (outputJobs.get(chatKey) ?? Promise.resolve()).catch(() => {}).then(() => { assertTopicOpen(chatKey); return action(); });
     outputJobs.set(chatKey, job);
     void job.finally(() => { if (outputJobs.get(chatKey) === job) outputJobs.delete(chatKey); }).catch(() => {});
     return job;
   };
   const deliver = (job: Promise<unknown>) => {
     deliveries.add(job);
-    void job.catch(() => { log("telegram_error"); }).finally(() => deliveries.delete(job));
+    void job.catch(deliveryError).finally(() => deliveries.delete(job));
   };
-  const send = async (chatKey: string, text: string, keyboard?: InlineKeyboard) => telegramRetry(() =>
-    bot.api.sendMessage(chatKey, text, { reply_markup: keyboard }));
+  const sendText = (chatKey: string, text: string, options: { parse_mode?: "HTML"; reply_markup?: InlineKeyboard } = {}) => {
+    assertTopicOpen(chatKey);
+    const { chatId, threadId } = parseChatKey(chatKey);
+    return bot.api.sendMessage(chatId, text, { ...threadOption(threadId), ...options });
+  };
+  const typing = (chatKey: string) => {
+    assertTopicOpen(chatKey);
+    const { chatId, threadId } = parseChatKey(chatKey);
+    return bot.api.sendChatAction(chatId, "typing", threadOption(threadId));
+  };
+  const editText = (chatKey: string, messageId: number, text: string,
+    options: Parameters<typeof bot.api.editMessageText>[3]) => {
+    assertTopicOpen(chatKey);
+    return bot.api.editMessageText(parseChatKey(chatKey).chatId, messageId, text, options);
+  };
+  const send = (chatKey: string, text: string, keyboard?: InlineKeyboard) => telegramRetry(() =>
+    sendText(chatKey, text, { reply_markup: keyboard }));
   const outboundReasons = {
     invalidPath: "outboundInvalidPath", notFound: "outboundNotFound", notFile: "outboundNotFile",
     notAllowed: "outboundNotAllowed", blocked: "outboundBlocked", empty: "outboundEmpty", tooLarge: "outboundTooLarge",
   } as const satisfies Record<OutboundFileErrorCode, MessageKey>;
-  const sendFiles = async (chatKey: string, requests: OutboundFileRequest[], truncated: number, baseCwd = manager.outboundBaseCwd(chatKey)) => {
+  const sendFiles = async (chatKey: string, requests: OutboundFileRequest[], truncated: number, baseCwd?: string) => {
+    if (deletedTopics.has(chatKey)) return;
+    baseCwd ??= manager.outboundBaseCwd(chatKey);
+    // Check each API attempt, including retries/fallbacks after an in-flight upload.
+    const api = {
+      sendPhoto: (...args: Parameters<typeof bot.api.sendPhoto>) => { assertTopicOpen(chatKey); return bot.api.sendPhoto(...args); },
+      sendAudio: (...args: Parameters<typeof bot.api.sendAudio>) => { assertTopicOpen(chatKey); return bot.api.sendAudio(...args); },
+      sendDocument: (...args: Parameters<typeof bot.api.sendDocument>) => { assertTopicOpen(chatKey); return bot.api.sendDocument(...args); },
+    };
     for (const request of requests) {
+      if (deletedTopics.has(chatKey)) return;
       try {
         const file = manager.prepareOutboundFile(chatKey, request.rawPath, request.caption, baseCwd);
-        await sendOutboundFile(bot.api, chatKey, file);
+        await sendOutboundFile(api, chatKey, file);
       } catch (error) {
+        if (deletedTopics.has(chatKey)) return;
+        if (isThreadNotFoundError(error)) { log("topic_not_found"); return; }
         const blocked = error instanceof OutboundFileError;
         log(blocked ? "outbound_file_blocked" : "telegram_error");
         const reason = blocked && Object.hasOwn(outboundReasons, error.code) ? outboundReasons[error.code] : "outboundSendFailed";
@@ -67,15 +103,22 @@ export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> &
           await send(chatKey, tr(chatKey, "outboundError", {
             label: safeOutboundFilename(request.rawPath), reason: tr(chatKey, reason),
           }));
-        } catch { log("telegram_error"); } // Even a failed error notice must not stop the remaining files.
+        } catch (error) {
+          if (deletedTopics.has(chatKey)) return;
+          if (isThreadNotFoundError(error)) { log("topic_not_found"); return; }
+          log("telegram_error");
+        } // Other failed notices must not stop the remaining files.
       }
     }
-    if (truncated > 0) await send(chatKey, tr(chatKey, "outboundTruncated", { count: truncated }));
+    if (truncated > 0 && !deletedTopics.has(chatKey)) await send(chatKey, tr(chatKey, "outboundTruncated", { count: truncated }));
   };
   const updateApproval = async (approval: PendingApproval) => {
-    if (!approval.messageId) return;
-    await telegramRetry(() => bot.api.editMessageText(approval.chatId, approval.messageId!,
-      (redact(approval.text, manager.locale(approval.chatId)).trim() || tr(approval.chatId, "approvalFallback")) + "\n\n" + formatCardStatus(approval.status, "approval", manager.locale(approval.chatId)), { reply_markup: { inline_keyboard: [] } }));
+    if (deletedTopics.has(approval.chatId) || !approval.messageId) return;
+    await telegramRetry(() => {
+      assertTopicOpen(approval.chatId);
+      return editText(approval.chatId, approval.messageId!,
+        (redact(approval.text, manager.locale(approval.chatId)).trim() || tr(approval.chatId, "approvalFallback")) + "\n\n" + formatCardStatus(approval.status, "approval", manager.locale(approval.chatId)), { reply_markup: { inline_keyboard: [] } });
+    });
   };
   const questionView = (q: PendingQuestion) => {
     const qt = (key: MessageKey) => tr(q.chatId, key);
@@ -98,6 +141,7 @@ export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> &
   const refreshQuestion = (q: PendingQuestion) => {
     const previous = questionJobs.get(q.token) ?? Promise.resolve();
     const job = previous.then(async () => {
+      if (deletedTopics.has(q.chatId)) return;
       const view = questionView(q), signature = JSON.stringify(view);
       if (q.messageId === undefined) {
         if (q.status) return;
@@ -105,16 +149,17 @@ export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> &
         questionViews.set(q, signature);
         // A queued update/end event follows this job if state changed during sendMessage.
       } else if (questionViews.get(q) !== signature) {
-        await telegramRetry(() => bot.api.editMessageText(q.chatId, q.messageId!, view.text, { reply_markup: view.keyboard }));
+        await telegramRetry(() => editText(q.chatId, q.messageId!, view.text, { reply_markup: view.keyboard }));
         questionViews.set(q, signature);
       }
-    }).catch(() => { log("telegram_error"); });
+    }).catch(deliveryError);
     questionJobs.set(q.token, job); deliver(job);
     void job.finally(() => { if (questionJobs.get(q.token) === job) questionJobs.delete(q.token); });
   };
   const event = (e: BridgeEvent) => {
+    if (deletedTopics.has(e.chatKey)) return;
     if (e.kind === "async-typing") {
-      void bot.api.sendChatAction(e.chatKey, "typing").catch(() => {}); return;
+      deliver(typing(e.chatKey)); return;
     }
     if (e.kind === "async-output") {
       // Capture cwd before queuing: /new or /resume may switch sessions during delivery.
@@ -123,7 +168,7 @@ export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> &
       deliver(ordered(e.chatKey, async () => {
         if (cleanText.trim()) {
           for (const chunk of splitText(renderTables(cleanText)))
-            await sendFormatted(chunk, (body, mode) => bot.api.sendMessage(e.chatKey, body, { parse_mode: mode }));
+            await sendFormatted(chunk, (body, mode) => sendText(e.chatKey, body, { parse_mode: mode }));
         } else if (requests.length) await send(e.chatKey, tr(e.chatKey, "outboundCompleted", { count: requests.length }));
         if (requests.length || truncated) await sendFiles(e.chatKey, requests, truncated, baseCwd);
       })); return;
@@ -146,32 +191,41 @@ export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> &
     const id = e.turn.turnId;
     if (e.kind === "turn-start") {
       const baseCwd = manager.outboundBaseCwd(e.chatKey);
-      renderers.set(id, new ProgressRenderer({
-        send: (text, mode) => ordered(e.chatKey, async () => (await bot.api.sendMessage(e.chatKey, text, { parse_mode: mode })).message_id),
-        edit: (messageId, text, mode) => ordered(e.chatKey, async () => { await bot.api.editMessageText(e.chatKey, messageId, text, { parse_mode: mode }); }),
-        typing: async () => { await bot.api.sendChatAction(e.chatKey, "typing"); },
+      renderers.set(id, { chatKey: e.chatKey, renderer: new ProgressRenderer({
+        send: (text, mode) => ordered(e.chatKey, async () => (await sendText(e.chatKey, text, { parse_mode: mode })).message_id),
+        edit: (messageId, text, mode) => ordered(e.chatKey, async () => { await editText(e.chatKey, messageId, text, { parse_mode: mode }); }),
+        typing: async () => { await typing(e.chatKey); },
         sendFiles: (requests, truncated) => ordered(e.chatKey, () => sendFiles(e.chatKey, requests, truncated, baseCwd)),
-      }, e.turn, 1500, () => manager.locale(e.chatKey)));
-    } else if (e.kind === "turn-update") renderers.get(id)?.update(e.turn);
+      }, e.turn, 1500, () => manager.locale(e.chatKey)) });
+    } else if (e.kind === "turn-update") renderers.get(id)?.renderer.update(e.turn);
     else {
-      const renderer = renderers.get(id);
+      const renderer = renderers.get(id)?.renderer;
       if (renderer) deliver(renderer.finish(e.turn, e.outcome).finally(() => renderers.delete(id)));
     }
   };
   const unsubscribe = manager.onEvent(event);
   bot.use(async (ctx, next) => {
     if (!isAuthorized(ctx.chat, ctx.from, config.allowedIds)) { log("unauthorized_blocked"); return; }
-    // Remember language even for authorized updates without a matching business handler.
+    if (isTopicServiceMessage(ctx.message) || deletedTopics.has(key(ctx))) return;
+    // Deletion must not create an empty topic's state or change existing state on API failure.
+    const deleting = (!ctx.message || !hasForwardOrigin(ctx.message)) && ctx.hasCommand("topic") &&
+      /^delete(?:\s|$)/i.test(argument(ctx));
     await safe(async () => {
-      manager.setLocale(key(ctx), resolveLocale(ctx.from?.language_code, config.locale ?? "auto", manager.locale(key(ctx))));
+      if (!deleting) manager.setLocale(key(ctx), resolveLocale(ctx.from?.language_code, config.locale ?? "auto", manager.locale(key(ctx))));
       // Forwarded slash text bypasses registered commands, even when Telegram supplies command entities.
       if (ctx.message?.text && hasForwardOrigin(ctx.message)) await receiveText(ctx);
       else await next();
     })(ctx);
   });
-  const key = (ctx: Context) => String(ctx.chat!.id);
-  const tr = (chatKey: string, name: MessageKey, values?: Record<string, string | number>) => t(manager.locale(chatKey), name, values);
-  const ct = (ctx: Context, name: MessageKey, values?: Record<string, string | number>) => tr(key(ctx), name, values);
+  const key = chatKeyFromContext;
+  const tr = (chatKey: string, name: MessageKey, values?: Record<string, string | number>) => {
+    assertTopicOpen(chatKey);
+    return t(manager.locale(chatKey), name, values);
+  };
+  const ct = (ctx: Context, name: MessageKey, values?: Record<string, string | number>) => {
+    assertTopicOpen(key(ctx));
+    return t(resolveLocale(ctx.from?.language_code, config.locale ?? "auto", manager.locale(key(ctx))), name, values);
+  };
   const reply = async (ctx: Context, text: string, keyboard?: InlineKeyboard) => {
     let id = 0;
     const chunks = splitText(text);
@@ -182,36 +236,42 @@ export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> &
   const safe = (handler: (ctx: Context) => Promise<unknown>) => async (ctx: Context) => {
     try { await handler(ctx); }
     catch (error) {
+      if (deletedTopics.has(key(ctx))) return;
+      if (isThreadNotFoundError(error)) { log("topic_not_found"); return; }
       log("telegram_error");
       // Error messages are never trusted, including ones that resemble former Chinese UI prefixes.
       const locale = resolveLocale(ctx.from?.language_code, config.locale ?? "auto", manager.locale(key(ctx)));
       const message = error instanceof UiError || error instanceof AttachmentError
         ? formatUiError(error.code, locale) : t(locale, "genericError");
-      try { await reply(ctx, message); } catch { log("telegram_error"); }
+      try { await reply(ctx, message); } catch (error) { log(isThreadNotFoundError(error) ? "topic_not_found" : "telegram_error"); }
     }
   };
   interface InboundItem extends InboundEntry { text: string; source?: AttachmentSource }
   const inboundJobs = new Map<string, Promise<void>>();
   let stopping = false;
   const inboundOrdered = (chatKey: string, action: () => Promise<void>): Promise<void> => {
-    const job = (inboundJobs.get(chatKey) ?? Promise.resolve()).catch(() => {}).then(action).catch(async error => {
+    const job = (inboundJobs.get(chatKey) ?? Promise.resolve()).catch(() => {}).then(async () => {
+      if (!deletedTopics.has(chatKey)) await action();
+    }).catch(async error => {
+      if (deletedTopics.has(chatKey)) return;
+      if (isThreadNotFoundError(error)) { log("topic_not_found"); return; }
       log("telegram_error");
       try { await send(chatKey, error instanceof UiError || error instanceof AttachmentError
         ? formatUiError(error.code, manager.locale(chatKey)) : tr(chatKey, "genericError")); }
-      catch { log("telegram_error"); }
+      catch (error) { log(isThreadNotFoundError(error) ? "topic_not_found" : "telegram_error"); }
     });
     inboundJobs.set(chatKey, job); deliver(job);
     void job.finally(() => { if (inboundJobs.get(chatKey) === job) inboundJobs.delete(chatKey); });
     return job;
   };
   const submitInbound = async (chatKey: string, items: InboundItem[]) => {
-    if (stopping || usageAbort.signal.aborted) return;
+    if (stopping || usageAbort.signal.aborted || deletedTopics.has(chatKey)) return;
     const batch: InboundBatch = { images: [], documents: [] };
     const texts = items.map(item => item.text).filter(Boolean);
     batch.text = texts.join("\n\n");
     let inlineImageBytes = 0;
     for (const item of items) {
-      if (stopping || usageAbort.signal.aborted) return;
+      if (stopping || usageAbort.signal.aborted || deletedTopics.has(chatKey)) return;
       const source = item.source;
       if (!source) continue;
       let data: Buffer;
@@ -222,10 +282,13 @@ export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> &
           fetch: services.fetch, signal: usageAbort.signal,
         });
       } catch (error) {
-        if (stopping || usageAbort.signal.aborted) return;
+        if (stopping || usageAbort.signal.aborted || deletedTopics.has(chatKey)) return;
         log("telegram_error");
         try { await send(chatKey, error instanceof AttachmentError ? formatUiError(error.code, manager.locale(chatKey)) : tr(chatKey, "genericError")); }
-        catch { log("telegram_error"); }
+        catch (error) {
+          if (isThreadNotFoundError(error)) throw error; // Let inboundOrdered stop this batch without another notice.
+          log("telegram_error");
+        }
         continue;
       }
       if (source.image && inlineImageBytes + data.byteLength <= MAX_INLINE_IMAGE_BYTES) {
@@ -235,7 +298,7 @@ export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> &
         batch.documents.push({ data, mimeType: source.mimeType, name: source.image ? "image-" + item.messageId + extension : source.name ?? "document" });
       }
     }
-    if (stopping || usageAbort.signal.aborted) return;
+    if (stopping || usageAbort.signal.aborted || deletedTopics.has(chatKey)) return;
     if (!batch.images.length && !batch.documents.length && !batch.text) return;
     // Keep the original public single-message entry points and byte-for-byte prompt contract.
     if (items.length === 1 && !items[0]!.mediaGroupId) {
@@ -251,15 +314,16 @@ export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> &
   const batcher = new InboundBatcher<InboundItem>({
     messageBatchMs: config.messageBatchMs ?? 0, albumDebounceMs: config.albumDebounceMs ?? 800,
     onFlush: (chatKey, items) => inboundOrdered(chatKey, () => submitInbound(chatKey, items)),
-    onTyping: chatKey => deliver(bot.api.sendChatAction(chatKey, "typing")),
+    onTyping: chatKey => deliver(typing(chatKey)),
     onError: () => { log("telegram_error"); },
   });
   const flushInbound = async (chatKey: string) => {
     await batcher.flush(chatKey);
     await inboundJobs.get(chatKey);
+    assertTopicOpen(chatKey);
   };
   const enqueue = (ctx: Context, source?: AttachmentSource) => {
-    if (stopping) return;
+    if (stopping || deletedTopics.has(key(ctx))) return;
     const chatKey = key(ctx), message = ctx.message!;
     manager.userInput(chatKey);
     const text = applyMessageContext(message.text ?? message.caption ?? "",
@@ -281,6 +345,7 @@ export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> &
   };
   const argument = (ctx: Context) => typeof ctx.match === "string" ? ctx.match.trim() : "";
   const summary = (chatKey: string) => {
+    assertTopicOpen(chatKey);
     const s = manager.snapshot(chatKey);
     const st = (name: MessageKey) => tr(chatKey, name);
     const missing = st(s.loaded ? "unsupportedModel" : "notLoaded");
@@ -331,6 +396,63 @@ export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> &
     if (arg) { await manager.setCwd(key(ctx), arg); await reply(ctx, ct(ctx, "cwdUpdated")); }
     else { const s = manager.snapshot(key(ctx)).state; await reply(ctx, ct(ctx, "cwdView", { cwd: s.activeSessionCwd ?? ct(ctx, "notCreated"), defaultCwd: s.defaultCwd })); }
   }));
+  const topicsEnabled = () => bot.isInited() && Boolean(bot.botInfo.has_topics_enabled);
+  const topicStatus = (ctx: Context) => {
+    const { threadId } = parseChatKey(key(ctx));
+    return ct(ctx, "topicMode", { mode: ct(ctx, topicsEnabled() ? "topicsEnabled" : "topicsDisabled"),
+      thread: threadId === undefined ? ct(ctx, "mainChat") : ct(ctx, "topicThread", { id: threadId }) });
+  };
+  bot.command("topic", safe(async ctx => {
+    const arg = argument(ctx), match = /^(new|rename|delete)(?:\s+([\s\S]*))?$/i.exec(arg);
+    const command = match?.[1]?.toLowerCase(), rename = command === "rename", deleting = command === "delete";
+    const rawName = match ? (match[2] ?? "").trim() : arg;
+    if ((!deleting && !rawName) || (deleting && rawName && rawName.toLowerCase() !== "force")) {
+      await reply(ctx, ct(ctx, "topicUsage") + "\n\n" + topicStatus(ctx)); return;
+    }
+    if (!topicsEnabled()) {
+      try { bot.botInfo = await bot.api.getMe(); } catch { /* Treat an unsuccessful refresh as disabled. */ }
+    }
+    if (!topicsEnabled()) { await reply(ctx, ct(ctx, "topicEnable")); return; }
+    const chatKey = key(ctx), { chatId, threadId } = parseChatKey(chatKey);
+    if (deleting) {
+      if (threadId === undefined) { await reply(ctx, ct(ctx, "topicDeleteInside")); return; }
+      const force = rawName.toLowerCase() === "force";
+      if (!force && manager.snapshot(chatKey).turn) { await reply(ctx, ct(ctx, "topicDeleteRunning")); return; }
+      // Telegram may refuse deletion (e.g. the last topic). Do not cancel or clear anything first.
+      try { await telegramRetry(() => bot.api.deleteForumTopic(chatId, threadId)); }
+      catch (error) {
+        if (isThreadNotFoundError(error)) log("topic_not_found");
+        else { log("telegram_error"); await reply(ctx, ct(ctx, "topicDeleteFailed")); return; }
+      }
+      deletedTopics.add(chatKey);
+      batcher.drop(chatKey); menus.delete(chatKey); sessionMenus.delete(chatKey);
+      for (const [id, entry] of renderers) {
+        if (entry.chatKey !== chatKey) continue;
+        deliver(entry.renderer.dispose(true)); renderers.delete(id);
+      }
+      await manager.deleteChat(chatKey, true);
+      return; // No confirmation to the deleted topic or main chat.
+    }
+    if (rename && threadId === undefined) { await reply(ctx, ct(ctx, "topicRenameInside")); return; }
+    const name = sanitizeTopicName(rawName);
+    if (!name) { await reply(ctx, ct(ctx, "topicNameInvalid")); return; }
+    try {
+      if (rename) {
+        await telegramRetry(() => bot.api.editForumTopic(chatId, threadId!, { name }));
+        await reply(ctx, ct(ctx, "topicRenamed", { name }));
+      } else {
+        const created = await telegramRetry(() => bot.api.createForumTopic(chatId, name));
+        // Do not initialize a runtime or an ACP session for an empty new topic.
+        try { await send(encodeChatKey(chatId, created.message_thread_id), ct(ctx, "topicReady")); }
+        catch (error) { log(isThreadNotFoundError(error) ? "topic_not_found" : "telegram_error"); }
+        await reply(ctx, ct(ctx, "topicCreated", { name, id: created.message_thread_id }));
+      }
+    } catch (error) {
+      if (isThreadNotFoundError(error)) { log("topic_not_found"); return; }
+      log("telegram_error");
+      await reply(ctx, ct(ctx, "topicFailed"));
+    }
+  }));
   bot.command("status", safe(async ctx => {
     const b = backend(), snapshot = manager.snapshot(key(ctx)), t = snapshot.turn;
     await reply(ctx, ct(ctx, "status", { version: b.version, connection: ct(ctx, b.connected ? "connected" : "disconnected"),
@@ -338,7 +460,7 @@ export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> &
       task: t ? ct(ctx, "taskDetails", { state: ct(ctx, t.canceling ? "canceling" : "running"),
         seconds: Math.max(0, Math.round((Date.now() - t.startedAt) / 1000)), steer: t.steerCount }) : ct(ctx, "idle"),
       approvals: t?.pendingApprovals.size ?? 0, questions: t?.pendingQuestions.size ?? 0,
-      context: formatContextUsage(snapshot.contextUsage, manager.locale(key(ctx))) }));
+      context: formatContextUsage(snapshot.contextUsage, manager.locale(key(ctx))) }) + "\n" + topicStatus(ctx));
   }));
   for (const [command, id, prefix] of [["model", "model", "m"], ["effort", "thought_level", "e"], ["mode", "mode", "md"]] as const) {
     bot.command(command, safe(async ctx => {
@@ -440,7 +562,7 @@ export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> &
       await Promise.allSettled([...inboundJobs.values()]);
       unsubscribe();
       if (usageJob) await usageJob.catch(() => {});
-      await Promise.allSettled([...renderers.values()].map(r => r.dispose()));
+      await Promise.allSettled([...renderers.values()].map(({ renderer }) => renderer.dispose()));
       while (deliveries.size) await Promise.allSettled([...deliveries]);
     },
   };

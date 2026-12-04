@@ -30,8 +30,18 @@ export class StateStore {
     }
   }
   get(chatKey: string): ChatState | undefined { const value = this.state.chats[chatKey]; return value ? { ...value } : undefined; }
+  entries(): Array<[string, ChatState]> { return Object.entries(this.state.chats).map(([key, state]) => [key, { ...state }]); }
   set(chatKey: string, value: ChatState): void {
-    const next = { version: 1 as const, chats: { ...this.state.chats, [chatKey]: { ...value } } };
+    this.write({ version: 1, chats: { ...this.state.chats, [chatKey]: { ...value } } });
+  }
+  delete(chatKey: string): boolean {
+    if (!Object.hasOwn(this.state.chats, chatKey)) return false;
+    const chats = { ...this.state.chats };
+    delete chats[chatKey];
+    this.write({ version: 1, chats });
+    return true;
+  }
+  private write(next: PersistedState): void {
     mkdirSync(dirname(this.file), { recursive: true, mode: 0o700 });
     chmodSync(dirname(this.file), 0o700);
     const temp = this.file + ".tmp." + process.pid;
