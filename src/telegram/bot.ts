@@ -1,5 +1,8 @@
 import { Bot, InlineKeyboard, type Context } from "grammy";
-import { basename } from "node:path";
+import { basename, resolve } from "node:path";
+import { randomBytes } from "node:crypto";
+import { loadLongTermMemory, MEMORY_FILENAME, MAX_MEMORY_BYTES } from "../bridge/memory.js";
+import { searchHistory } from "../bridge/history.js";
 import { chatKeyFromContext, encodeChatKey, isThreadNotFoundError, isTopicServiceMessage, parseChatKey, sanitizeTopicName, threadOption } from "./topics.js";
 import type { Config } from "../config.js";
 import type { SessionInfo } from "../acp/types.js";
@@ -14,7 +17,7 @@ import { AttachmentError, downloadAttachment, imagePrompt, IMAGE_MIME_TYPES, MAX
 import { InboundBatcher, type InboundEntry } from "./inbound-batcher.js";
 import { applyMessageContext, extractMessageContext, hasForwardOrigin } from "./context.js";
 import type { InboundBatch } from "../bridge/session-manager.js";
-import { commands, help, t, resolveLocale, UiError, formatUiError, formatCardStatus, type MessageKey } from "../i18n.js";
+import { commands, help, t, resolveLocale, UiError, formatUiError, formatCardStatus, memoryConsolidationPrompt, type MessageKey } from "../i18n.js";
 
 export function isAuthorized(chat: { type: string } | undefined, from: { id: number } | undefined, allowedIds: Set<number>): boolean {
   return chat?.type === "private" && !!from && allowedIds.has(from.id);
@@ -26,13 +29,18 @@ interface Menu {
 }
 interface SessionMenu { messageId: number; expires: number; sessions: SessionInfo[]; version: number }
 const MENU_TTL = 10 * 60 * 1000;
+const MEMORY_TTL = 30 * 60 * 1000;
+interface MemoryAction { chatKey: string; sessionId: string; messageId: number; text: string; expires: number }
 class DeletedTopicError extends Error {}
-export interface BotServices { fetch?: typeof globalThis.fetch; queryUsage?: typeof queryUsage }
+export interface BotServices { fetch?: typeof globalThis.fetch; queryUsage?: typeof queryUsage;
+  loadLongTermMemory?: typeof loadLongTermMemory; searchHistory?: typeof searchHistory }
 export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> & Partial<Pick<Config, "agyBinary" | "locale" | "messageBatchMs" | "albumDebounceMs">>, manager: SessionManager,
   backend: () => { version: string; pid?: number; connected: boolean }, services: BotServices = {}) {
   const bot = new Bot(config.token);
   const menus = new Map<string, Menu>();
   const sessionMenus = new Map<string, SessionMenu>();
+  const memoryActions = new Map<string, MemoryAction>();
+  const finalJobs = new Map<string, Promise<void>>();
   const renderers = new Map<string, { chatKey: string; renderer: ProgressRenderer }>();
   // Tombstones suppress late updates, queued output and cancellation cards after confirmed deletion.
   const deletedTopics = new Set<string>();
@@ -158,6 +166,33 @@ export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> &
   };
   const event = (e: BridgeEvent) => {
     if (deletedTopics.has(e.chatKey)) return;
+    if (e.kind === "chat-deleted") {
+      for (const [token, action] of memoryActions) if (action.chatKey === e.chatKey) memoryActions.delete(token);
+      finalJobs.delete(e.chatKey); return;
+    }
+    if (e.kind === "context-warning") {
+      // finish() queues its own ordered operations asynchronously, possibly many chunks/files.
+      // Wait outside ordered() to avoid overtaking the final or deadlocking that queue.
+      const final = finalJobs.get(e.chatKey) ?? Promise.resolve();
+      deliver(final.then(() => ordered(e.chatKey, async () => {
+        if (manager.snapshot(e.chatKey).state.activeSessionId !== e.sessionId) return;
+        for (const [token, action] of memoryActions) if (action.expires <= Date.now()) memoryActions.delete(token);
+        let token: string;
+        do { token = randomBytes(4).toString("hex"); } while (memoryActions.has(token));
+        const tokens = (n: number) => n >= 1000 ? (n / 1000).toFixed(1) + "k" : String(n);
+        const text = tr(e.chatKey, e.tier === 1 ? "contextWarning1" : "contextWarning2", {
+          percent: e.usage.percent.toFixed(1), used: tokens(e.usage.used), size: tokens(e.usage.size),
+        });
+        const message = await send(e.chatKey, text, new InlineKeyboard().text(tr(e.chatKey, "memoryButton"), "mem:" + token));
+        // Deletion/session switch can happen while Telegram is sending the card.
+        if (deletedTopics.has(e.chatKey)) return;
+        if (manager.snapshot(e.chatKey).state.activeSessionId !== e.sessionId) {
+          await editText(e.chatKey, message.message_id, text, { reply_markup: { inline_keyboard: [] } }); return;
+        }
+        memoryActions.set(token, { chatKey: e.chatKey, sessionId: e.sessionId, messageId: message.message_id,
+          text, expires: Date.now() + MEMORY_TTL });
+      }))); return;
+    }
     if (e.kind === "async-typing") {
       deliver(typing(e.chatKey)); return;
     }
@@ -200,7 +235,11 @@ export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> &
     } else if (e.kind === "turn-update") renderers.get(id)?.renderer.update(e.turn);
     else {
       const renderer = renderers.get(id)?.renderer;
-      if (renderer) deliver(renderer.finish(e.turn, e.outcome).finally(() => renderers.delete(id)));
+      if (renderer) {
+        const final = renderer.finish(e.turn, e.outcome).finally(() => renderers.delete(id));
+        finalJobs.set(e.chatKey, final);
+        deliver(final.finally(() => { if (finalJobs.get(e.chatKey) === final) finalJobs.delete(e.chatKey); }));
+      }
     }
   };
   const unsubscribe = manager.onEvent(event);
@@ -211,7 +250,8 @@ export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> &
     const deleting = (!ctx.message || !hasForwardOrigin(ctx.message)) && ctx.hasCommand("topic") &&
       /^delete(?:\s|$)/i.test(argument(ctx));
     await safe(async () => {
-      if (!deleting) manager.setLocale(key(ctx), resolveLocale(ctx.from?.language_code, config.locale ?? "auto", manager.locale(key(ctx))));
+      const localRead = !hasForwardOrigin(ctx.message ?? {}) && (ctx.hasCommand("memory") || ctx.hasCommand("history"));
+      if (!deleting && !localRead) manager.setLocale(key(ctx), resolveLocale(ctx.from?.language_code, config.locale ?? "auto", manager.locale(key(ctx))));
       // Forwarded slash text bypasses registered commands, even when Telegram supplies command entities.
       if (ctx.message?.text && hasForwardOrigin(ctx.message)) await receiveText(ctx);
       else await next();
@@ -355,6 +395,31 @@ export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> &
         id + st("separator") + (s.options.find(o => o.id === id)?.currentValue ?? missing)).join("\n") });
   };
   bot.command("help", safe(ctx => reply(ctx, help(manager.locale(key(ctx))))));
+  bot.command("memory", safe(async ctx => {
+    // Read-only: do not flush pending input, acquire ACP sessions or invalidate recovery.
+    const result = await (services.loadLongTermMemory ?? loadLongTermMemory)(manager.memoryOptions());
+    if (result.kind !== "ok") { await reply(ctx, ct(ctx, result.kind === "missing" ? "memoryMissing" : "memorySkipped")); return; }
+    await reply(ctx, ct(ctx, "memoryHeader", { used: (result.bytes / 1024).toFixed(1),
+      limit: (MAX_MEMORY_BYTES / 1024).toFixed(1), percent: result.percent.toFixed(1) }) +
+      (result.truncated ? "\n" + ct(ctx, "memoryTruncated") : ""));
+    for (const chunk of splitText(renderTables(result.text || ct(ctx, "memoryEmpty"))))
+      await sendFormatted(chunk, (body, mode) => sendText(key(ctx), body, { parse_mode: mode }));
+  }));
+  bot.command("history", safe(async ctx => {
+    const result = await (services.searchHistory ?? searchHistory)(manager.memoryOptions(), argument(ctx));
+    if (result.kind !== "ok") { await reply(ctx, ct(ctx, result.kind === "usage" ? "historyUsage" : "historyInvalidRegex")); return; }
+    const role = (value: string) => value === "user" ? ct(ctx, "historyUser") : value === "assistant" ? ct(ctx, "historyAssistant") : value;
+    const entries = result.matches.map(match => {
+      const threadId = match.threadId ?? parseChatKey(match.chatKey).threadId;
+      const date = new Date(match.ts);
+      return ct(ctx, "historyEntry", { date: Number.isFinite(date.getTime()) ? date.toISOString() : ct(ctx, "unknownTime"),
+        source: threadId === undefined ? ct(ctx, "mainChat") : ct(ctx, "topicThread", { id: threadId }),
+        session: match.sessionId?.slice(0, 8) ?? ct(ctx, "none"), role: role(match.role), kind: match.kind, excerpt: match.excerpt }) +
+        (match.contextExcerpt ? "\n" + ct(ctx, "historyContext", { role: role(match.contextRole ?? "assistant"), excerpt: match.contextExcerpt }) : "");
+    });
+    await reply(ctx, [ct(ctx, entries.length ? "historyTitle" : "historyEmpty"), ...entries,
+      ...(result.hasMore ? [ct(ctx, "historyMore")] : []), ...(result.budgetReached ? [ct(ctx, "historyBudget")] : [])].join("\n\n"));
+  }));
   bot.command("send", safe(async ctx => {
     const body = argument(ctx);
     if (!body) { await reply(ctx, ct(ctx, "sendUsage")); return; }
@@ -426,6 +491,8 @@ export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> &
       }
       deletedTopics.add(chatKey);
       batcher.drop(chatKey); menus.delete(chatKey); sessionMenus.delete(chatKey);
+      for (const [token, action] of memoryActions) if (action.chatKey === chatKey) memoryActions.delete(token);
+      finalJobs.delete(chatKey);
       for (const [id, entry] of renderers) {
         if (entry.chatKey !== chatKey) continue;
         deliver(entry.renderer.dispose(true)); renderers.delete(id);
@@ -503,6 +570,39 @@ export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> &
   bot.on("callback_query:data", safe(async ctx => {
     const data = ctx.callbackQuery!.data!, chatKey = key(ctx);
     const ack = (text: string) => telegramRetry(() => ctx.answerCallbackQuery({ text }));
+    const memory = /^mem:([a-f0-9]{8})$/.exec(data);
+    if (memory) {
+      const token = memory[1]!, action = memoryActions.get(token), messageId = ctx.callbackQuery!.message?.message_id;
+      const snapshot = manager.snapshot(chatKey);
+      if (!action || action.chatKey !== chatKey || action.messageId !== messageId || action.expires <= Date.now() ||
+        action.sessionId !== snapshot.state.activeSessionId) {
+        // A forged cross-topic/message callback must never remove the valid card's button.
+        if (action && action.chatKey === chatKey && action.messageId === messageId) {
+          memoryActions.delete(token);
+          try { await editText(chatKey, action.messageId, action.text, { reply_markup: { inline_keyboard: [] } }); }
+          catch (error) { deliveryError(error); }
+        }
+        await ack(ct(ctx, "memoryExpired")); return;
+      }
+      if (snapshot.turn) { await ack(ct(ctx, "memoryBusy")); return; }
+      // Consume before the first await: simultaneous deliveries cannot start duplicate prompts.
+      memoryActions.delete(token);
+      const locale = manager.locale(chatKey), prompt = memoryConsolidationPrompt(locale, resolve(manager.memoryOptions().defaultCwd, MEMORY_FILENAME));
+      try { await editText(chatKey, action.messageId, action.text + "\n\n" + ct(ctx, "memoryTriggered"), { reply_markup: { inline_keyboard: [] } }); }
+      catch (error) { deliveryError(error); if (isThreadNotFoundError(error)) return; }
+      if (deletedTopics.has(chatKey)) return;
+      try { await ack(ct(ctx, "memoryTriggered")); } catch (error) { deliveryError(error); }
+      if (deletedTopics.has(chatKey)) return;
+      // Revalidate inside the manager's control queue after asynchronous Telegram operations.
+      const result = await manager.promptMemory(chatKey, action.sessionId, prompt);
+      if (result !== "started" && !deletedTopics.has(chatKey)) {
+        const status = ct(ctx, result === "busy" ? "memoryRetry" : "memoryExpired");
+        try { await editText(chatKey, action.messageId, action.text + "\n\n" + status, { reply_markup: { inline_keyboard: [] } }); }
+        catch (error) { deliveryError(error); }
+        await reply(ctx, status);
+      }
+      return;
+    }
     const question = /^q:([a-f0-9]{8}):(cancel|submit|t:\d{1,2}|\d{1,2})$/.exec(data);
     if (question) {
       const result = await manager.answerQuestion(chatKey, question[1]!, question[2]!, ctx.callbackQuery!.id);
@@ -558,7 +658,7 @@ export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> &
     },
     abortPendingOperations: () => { stopping = true; batcher.dispose(); usageAbort.abort(); },
     dispose: async () => {
-      stopping = true; batcher.dispose(); usageAbort.abort();
+      stopping = true; batcher.dispose(); usageAbort.abort(); memoryActions.clear();
       await Promise.allSettled([...inboundJobs.values()]);
       unsubscribe();
       if (usageJob) await usageJob.catch(() => {});

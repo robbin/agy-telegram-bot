@@ -28,6 +28,9 @@ export function validateCwd(path: string, roots: string[], stateFile: string, ho
 const envSchema = z.object({
   MESSAGE_BATCH_MS: z.string().regex(/^\d+$/).transform(Number).pipe(z.number().int().min(0).max(10000)).default(1200),
   ALBUM_DEBOUNCE_MS: z.string().regex(/^\d+$/).transform(Number).pipe(z.number().int().min(100).max(5000)).default(800),
+  HISTORY_ARCHIVE_ENABLED: z.enum(["true", "false"]).default("true"),
+  CONTEXT_WARN_PERCENT: z.string().regex(/^\d+$/).transform(Number)
+    .pipe(z.number().int().refine(value => value === 0 || (value >= 50 && value <= 95))).default(75),
   BOT_LOCALE: z.enum(["auto", "en", "zh"]).default("auto"),
   TELEGRAM_BOT_TOKEN: z.string().trim().min(1),
   TELEGRAM_ALLOWED_USER_IDS: z.string().trim().regex(/^[1-9]\d*(\s*,\s*[1-9]\d*)*$/),
@@ -45,6 +48,7 @@ const envSchema = z.object({
 });
 export interface Config {
   locale: LocalePreference;
+  historyArchiveEnabled: boolean; contextWarnPercent: number;
   messageBatchMs: number; albumDebounceMs: number;
   token: string; allowedIds: Set<number>; defaultCwd: string; stateFile: string;
   allowedCwdRoots: string[]; agyBinary: string; processPerSession: boolean;
@@ -65,7 +69,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, home = homedir(
   if (within(canonicalPath(stateFile), canonicalPath(defaultCwd))) throw new UiError(UiErrorCode.CwdContainsState);
   if (!roots.some(r => within(canonicalPath(defaultCwd), r))) throw new Error("默认目录不在允许范围内");
   if (!options.readOnly) mkdirSync(defaultCwd, { recursive: true, mode: 0o700 });
-  return { messageBatchMs: e.MESSAGE_BATCH_MS, albumDebounceMs: e.ALBUM_DEBOUNCE_MS, locale: e.BOT_LOCALE, token: e.TELEGRAM_BOT_TOKEN, allowedIds: new Set(ids),
+  return { historyArchiveEnabled: e.HISTORY_ARCHIVE_ENABLED === "true", contextWarnPercent: e.CONTEXT_WARN_PERCENT, messageBatchMs: e.MESSAGE_BATCH_MS, albumDebounceMs: e.ALBUM_DEBOUNCE_MS, locale: e.BOT_LOCALE, token: e.TELEGRAM_BOT_TOKEN, allowedIds: new Set(ids),
     defaultCwd: options.readOnly && !existsSync(defaultCwd)
       ? canonicalPath(defaultCwd) : validateCwd(defaultCwd, roots, stateFile, home), stateFile,
     allowedCwdRoots: roots, agyBinary: e.AGY_BINARY,

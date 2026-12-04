@@ -77,7 +77,9 @@ test("concurrent usage queries share one subprocess job and shutdown aborts it",
     return new Promise<UsageResult>(resolve => dependencies!.signal!.addEventListener("abort", () => resolve({ kind: "error", code: "failed" }), { once: true }));
   } });
   const first = h.message("/usage"); await until(() => count === 1);
-  const second = h.message("/usage"); await Promise.resolve();
+  const second = h.message("/usage");
+  // Let Grammy dispatch both commands before aborting the shared query.
+  await new Promise<void>(done => setImmediate(done));
   assert.equal(count, 1);
   h.ui.abortPendingOperations();
   await Promise.all([first, second]); assert.equal(h.launches(), 0);

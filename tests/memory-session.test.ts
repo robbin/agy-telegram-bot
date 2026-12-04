@@ -1,0 +1,149 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { setup, until } from "./helpers.js";
+import { emitUpdate } from "./telegram-helpers.js";
+import { imagePrompt } from "../src/telegram/attachments.js";
+import { Watch } from "../src/acp/watch.js";
+import { continuationPrompt } from "../src/bridge/recovery.js";
+import type { BridgeEvent } from "../src/bridge/session-manager.js";
+
+type Harness = ReturnType<typeof setup>;
+function records(h: Harness) {
+  const dir = resolve(h.cwd, "history");
+  return existsSync(dir) ? readdirSync(dir).sort().flatMap(file => readFileSync(resolve(dir, file), "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line))) : [];
+}
+const idle = (h: Harness, key = "1") => until(() => !h.manager.snapshot(key).turn);
+async function finish(h: Harness, key = "1") {
+  await h.client["request"]("test/finish", { sessionId: h.manager.snapshot(key).state.activeSessionId }).promise;
+  await idle(h, key);
+}
+const chunk = (text: string) => ({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
+const warnings = (h: Harness) => h.events.filter((e): e is Extract<BridgeEvent, { kind: "context-warning" }> => e.kind === "context-warning");
+async function measuredTurn(h: Harness, used: number, size = 200_000, key = "1") {
+  await h.manager.prompt(key, "silent-hold");
+  await emitUpdate(h, { sessionUpdate: "usage_update", used, size }, key);
+  await finish(h, key);
+}
+
+test("archives original user input, not first-turn instructions, plus complete assistant replies", async t => {
+  const h = setup(t, { sessionInstructions: true });
+  writeFileSync(resolve(h.cwd, "BOT.md"), "PRIVATE BOT RULE"); writeFileSync(resolve(h.cwd, "MEMORY.md"), "PRIVATE MEMORY FACT");
+  await h.manager.prompt("1", "hello archive"); await idle(h);
+  const rows = records(h); assert.deepEqual(rows.map(r => r.role), ["user", "assistant"]);
+  assert.equal(rows[0].text, "hello archive"); assert.equal(rows[0].chatKey, "1"); assert.equal(rows[0].cwd, h.cwd);
+  assert.ok(rows[0].sessionId); assert.ok(!("threadId" in rows[0])); assert.equal(rows[1].kind, "message");
+  for (const forbidden of ["Telegram Bridge Session Instructions", "PRIVATE BOT RULE", "PRIVATE MEMORY FACT"]) assert.ok(!JSON.stringify(rows.filter(r => r.role === "user")).includes(forbidden));
+});
+test("archive image, file and mixed batch use human-readable markers, never base64/upload templates", async t => {
+  const h = setup(t), data = Buffer.from("private binary payload");
+  await h.manager.prompt("1", imagePrompt(data, "image/png", "look here")); await idle(h);
+  await h.manager.prompt("1", imagePrompt(data, "image/png")); await idle(h);
+  await h.manager.document("1", data, "nested/report.txt", "text/plain", "read it"); await idle(h);
+  await h.manager.submitBatch("1", { text: "review these", images: [{ data, mimeType: "image/png" }, { data, mimeType: "image/png" }], documents: [{ data, name: "another.txt", mimeType: "text/plain" }] }); await idle(h);
+  const users = records(h).filter(r => r.role === "user");
+  assert.deepEqual(users.map(r => r.text), ["[image]\nlook here", "[image]", "[file: report.txt]\nread it", "review these\n[2 images]\n[file: another.txt]"]);
+  assert.ok(!JSON.stringify(users).includes(data.toString("base64"))); assert.ok(!JSON.stringify(users).includes(".telegram-uploads"));
+});
+test("document captions beginning with a slash remain ordinary archived input", async t => {
+  const h = setup(t);
+  await h.manager.document("1", Buffer.from("data"), "report.txt", "text/plain", "/not-a-command caption"); await idle(h);
+  await h.manager.submitBatch("1", { images: [], documents: [{ data: Buffer.from("data"), name: "batch.txt", mimeType: "text/plain" }], text: "/not-a-command batch" }); await idle(h);
+  assert.deepEqual(records(h).filter(r => r.role === "user").map(r => r.text), [
+    "[file: report.txt]\n/not-a-command caption", "/not-a-command batch\n[file: batch.txt]",
+  ]);
+});
+test("native and direct slash commands and automatic recovery input never enter archive", async t => {
+  t.mock.method(Watch.prototype, "start", () => {});
+  const h = setup(t, { mode: "native-commands", stallRecoveryEnabled: true, stallTimeoutMs: 1000, stallBackoffBaseMs: 0 });
+  for (const command of ["/swarm build", "/compact"]) { assert.equal(await h.manager.nativeCommand("1", command), true); await idle(h); }
+  await h.manager.prompt("1", "/compact details"); await idle(h);
+  await h.manager.prompt("1", "silent-hold");
+  const watch = h.manager["watch"]; let now = Date.now(); watch["now"] = () => now; now += 1000; watch.tick();
+  await until(() => h.sent.some(f => f.method === "session/prompt" && JSON.stringify(f.params).includes("System Auto-Recovery"))); await idle(h);
+  assert.deepEqual(records(h).filter(r => r.role === "user").map(r => r.text), ["silent-hold"]);
+  assert.ok(!JSON.stringify(records(h)).includes(continuationPrompt(1)));
+});
+test("partial and async assistant text strips send-file directives; topic deletion preserves archives", async t => {
+  const h = setup(t, { asyncOutput: { textSettleMs: 60_000 } });
+  await h.manager.prompt("1:10", "silent-hold");
+  await emitUpdate(h, chunk("partial work\n[[send-file: /private/output.txt]]"), "1:10");
+  await h.manager.cancel("1:10");
+  await emitUpdate(h, chunk("background result\n[[send-file: /private/async.txt]]"), "1:10");
+  h.manager["asyncOutput"].flush("1:10");
+  const rows = records(h), assistants = rows.filter(r => r.role === "assistant");
+  assert.deepEqual(assistants.map(r => r.kind), ["partial", "async"]);
+  assert.ok(assistants[0].text.includes("partial work")); assert.ok(assistants[1].text.includes("background result"));
+  assert.ok(rows.every(r => r.threadId === 10 && r.chatKey === "1:10"));
+  assert.ok(!JSON.stringify(rows).includes("send-file")); assert.ok(!JSON.stringify(rows).includes("/private"));
+  await h.manager.deleteChat("1:10"); assert.deepEqual(records(h), rows);
+});
+test("completed assistant replies strip outbound directives and file-only replies add no empty record", async t => {
+  const h = setup(t);
+  await h.manager.prompt("1", "silent-hold");
+  await emitUpdate(h, chunk("final answer\n[[send-file: /private/final.txt]]")); await finish(h);
+  await h.manager.prompt("1", "silent-hold");
+  await emitUpdate(h, chunk("[[send-file: /private/file-only.txt]]")); await finish(h);
+  const replies = records(h).filter(r => r.role === "assistant");
+  assert.equal(replies.length, 1); assert.equal(replies[0].kind, "message"); assert.equal(replies[0].text.trim(), "final answer");
+});
+test("archive destination stays global after cwd changes and archiving can be disabled", async t => {
+  const h = setup(t); await h.manager.setCwd("1", h.other); await h.manager.prompt("1", "cwd test"); await idle(h);
+  assert.equal(records(h)[0].cwd, h.other); assert.equal(existsSync(resolve(h.other, "history")), false);
+  const disabled = setup(t, { historyArchiveEnabled: false }); await disabled.manager.prompt("1", "not archived"); await idle(disabled);
+  assert.equal(existsSync(resolve(disabled.cwd, "history")), false);
+});
+test("failed archive writes do not interrupt prompts or assistant completion", async t => {
+  const h = setup(t), logs: string[] = []; writeFileSync(resolve(h.cwd, "history"), "not a directory");
+  t.mock.method(console, "log", (line: string) => logs.push(line));
+  await h.manager.prompt("1", "hello"); await idle(h);
+  assert.ok(h.events.some(e => e.kind === "turn-end" && e.outcome === "completed"));
+  assert.equal(logs.filter(line => JSON.parse(line).event === "history_write_failed").length, 2);
+  assert.ok(!logs.join("\n").includes(h.cwd));
+});
+test("context warning tiers, same-tier suppression, compact hysteresis and new-session reset", async t => {
+  const h = setup(t);
+  await measuredTurn(h, 149_999); assert.equal(warnings(h).length, 0);
+  await measuredTurn(h, 150_000); assert.deepEqual(warnings(h).map(e => e.tier), [1]);
+  assert.equal(warnings(h)[0]!.usage.percent, 75);
+  await measuredTurn(h, 178_000); assert.equal(warnings(h).length, 1);
+  await measuredTurn(h, 180_000); assert.deepEqual(warnings(h).map(e => e.tier), [1, 2]);
+  await measuredTurn(h, 195_000); assert.equal(warnings(h).length, 2);
+  await h.manager.prompt("1", "/compact"); await idle(h);
+  await emitUpdate(h, { sessionUpdate: "usage_update", used: 130_000, size: 200_000 });
+  await measuredTurn(h, 160_000); assert.deepEqual(warnings(h).map(e => e.tier), [1, 2, 1]);
+  await h.manager.newSession("1"); await measuredTurn(h, 190_000);
+  assert.deepEqual(warnings(h).map(e => e.tier), [1, 2, 1, 2]);
+  for (let i = 0; i < h.events.length; i++) if (h.events[i]!.kind === "context-warning") assert.equal(h.events[i - 1]!.kind, "turn-end");
+});
+for (const threshold of [0, 90, 95]) test("configured context threshold " + threshold, async t => {
+  const h = setup(t, { contextWarnPercent: threshold });
+  await measuredTurn(h, 150_000); assert.equal(warnings(h).length, 0);
+  await measuredTurn(h, 190_000); assert.deepEqual(warnings(h).map(e => e.tier), threshold ? [1] : []);
+  await measuredTurn(h, 200_000); assert.equal(warnings(h).length, threshold ? 1 : 0);
+});
+test("no warning on invalid usage or cancellation; topics have independent tiers", async t => {
+  const h = setup(t);
+  await h.manager.prompt("1", "silent-hold");
+  for (const usage of [{ used: -1, size: 10 }, { used: 1, size: 0 }, { used: "90", size: 100 }]) await emitUpdate(h, { sessionUpdate: "usage_update", ...usage });
+  await finish(h); assert.equal(warnings(h).length, 0);
+  await h.manager.prompt("1", "silent-hold"); await emitUpdate(h, { sessionUpdate: "usage_update", used: 190_000, size: 200_000 });
+  await h.manager.cancel("1"); assert.equal(warnings(h).length, 0);
+  await measuredTurn(h, 150_000); await measuredTurn(h, 150_000, 200_000, "1:10");
+  assert.deepEqual(warnings(h).map(e => [e.chatKey, e.tier]), [["1", 1], ["1:10", 1]]);
+});
+test("promptMemory checks session and busy state atomically in the control queue without rejected recovery invalidation", async t => {
+  const h = setup(t); await h.manager.newSession("1"); const id = h.manager.snapshot("1").state.activeSessionId!;
+  const invalidate = t.mock.method(h.manager["recovery"], "invalidate");
+  assert.equal(await h.manager.promptMemory("1", "stale", "memory"), "expired"); assert.equal(invalidate.mock.callCount(), 0);
+  const pending = h.manager.prompt("1", "silent-hold");
+  const busy = h.manager.promptMemory("1", id, "must not steer"); await pending; const count = invalidate.mock.callCount();
+  assert.equal(await busy, "busy"); assert.equal(invalidate.mock.callCount(), count); assert.equal(h.manager.snapshot("1").turn!.steerCount, 0);
+  await h.manager.cancel("1");
+  const switching = h.manager.newSession("1"), stale = h.manager.promptMemory("1", id, "wrong session"); await switching;
+  assert.equal(await stale, "expired");
+  const current = h.manager.snapshot("1").state.activeSessionId!;
+  assert.equal(await h.manager.promptMemory("1", current, "save memory"), "started");
+  assert.equal(await h.manager.promptMemory("1", current, "duplicate"), "busy");
+});

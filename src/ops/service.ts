@@ -188,7 +188,7 @@ export function parseDotEnv(text: string): NodeJS.ProcessEnv {
   // Node's own offline dotenv grammar also supports export, quotes and inline comments.
   return parseEnv(text);
 }
-const logEvents = new Set(["unauthorized_blocked", "outbound_file_blocked", "topic_not_found", "bot_instructions_skipped", "backend_reset", "telegram_error",
+const logEvents = new Set(["unauthorized_blocked", "outbound_file_blocked", "topic_not_found", "bot_instructions_skipped", "memory_skipped", "memory_truncated", "history_write_failed", "backend_reset", "telegram_error",
   "startup_failed", "started", "stopped", "state_invalid", "stall_detected", "stall_recovery"]);
 export function safeLogs(raw: string, lines: number): string {
   return raw.trimEnd().split("\n").slice(-lines).map(line => {

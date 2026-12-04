@@ -1,0 +1,264 @@
+import { constants, closeSync, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readSync,
+  readdirSync, realpathSync, writeFileSync, type Stats } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { canonicalPath, within } from "../config.js";
+import { log } from "../logger.js";
+import { isSensitivePath } from "./outbound-files.js";
+
+export interface HistoryOptions {
+  defaultCwd: string; allowedRoots: string[]; stateFile: string; historyArchiveEnabled?: boolean; now?: Date;
+}
+export interface HistoryEntry {
+  role: "user" | "assistant"; chatKey: string; threadId?: number; sessionId?: string; cwd?: string;
+  kind: "message" | "async" | "partial"; text: string;
+}
+export interface HistoryHit {
+  ts: string; role: HistoryEntry["role"]; chatKey: string; threadId?: number; sessionId?: string;
+  kind: HistoryEntry["kind"]; excerpt: string; contextRole?: HistoryEntry["role"]; contextExcerpt?: string;
+  file?: string; line?: number;
+}
+export type HistorySearchResult = { kind: "usage" | "invalid-regex" } |
+  { kind: "ok"; matches: HistoryHit[]; hasMore: boolean; budgetReached: boolean };
+export const MAX_HISTORY_TEXT_CHARS = 16_000;
+export const MAX_HISTORY_TEXT_CHARACTERS = MAX_HISTORY_TEXT_CHARS;
+export const MAX_HISTORY_FILES = 24;
+export const MAX_HISTORY_BYTES = 20 * 1024 * 1024;
+export const MAX_HISTORY_MATCHES = 8;
+const monthName = /^\d{4}-(?:0[1-9]|1[0-2])$/;
+const archiveName = /^\d{4}-(?:0[1-9]|1[0-2])\.jsonl$/;
+const sensitiveName = String.raw`(?:[\w-]*(?:token|secret|password|passwd|api[_-]?key|authorization|credential)[\w-]*|key|auth|sig|signature|session|cookie)`;
+const secretValue = String.raw`(?:\[(?:sensitive field|credential|sensitive argument) hidden\]|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|` +
+  "`(?:\\\\[\\s\\S]|[^`\\\\])*`" + String.raw`|[^\s,;}&#]+)`;
+const assignment = new RegExp(String.raw`(^|[^\w])(["']?)(${sensitiveName})\2(\s*[:=]\s*)${secretValue}`, "gim");
+const cliArgument = new RegExp(String.raw`(--${sensitiveName})([ \t]+)${secretValue}`, "gi");
+const queryNames = new Set("token access_token refresh_token id_token api_key apikey key secret password passwd auth authorization sig signature credential session cookie".split(" "));
+const hiddenField = "[sensitive field hidden]";
+
+/** Unlike log redaction, ordinary web links remain useful in the archive. */
+export function redactHistory(text: string): string {
+  return text
+    .replace(/-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----[\s\S]*?(?:-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----|$)/g, "[credential hidden]")
+    .replace(/\b[^\s/:@<>"']+:[^\s/@<>"']*@/g, "[credential hidden]@")
+    .replace(/([?&])([^\s=&#<>"']+)=(\[sensitive field hidden\]|[^\s&#<>"']*)/g, (all, separator: string, key: string) => {
+      let decoded = key;
+      try { decoded = decodeURIComponent(key); } catch { /* Leave malformed keys alone. */ }
+      return queryNames.has(decoded.toLowerCase()) ? `${separator}${key}=${hiddenField}` : all;
+    })
+    .replace(/\bBearer\s+[^\s,;"'<>]+/gi, "[credential hidden]")
+    .replace(assignment, (_all, prefix: string, quote: string, name: string, separator: string) =>
+      `${prefix}${quote}${name}${quote}${separator}${hiddenField}`)
+    .replace(cliArgument, (_all, flag: string, space: string) => `${flag}${space}[sensitive argument hidden]`)
+    .replace(/\b\d{6,}:[A-Za-z0-9_-]{20,}\b/g, "[credential hidden]")
+    .replace(/\b(?:AIza[\w-]{20,}|sk-[\w-]{12,}|ghp_[\w]{12,}|github_pat_[\w]{12,}|xox[baprs]-[\w-]{10,}|AKIA[A-Z0-9]{16})\b/g, "[credential hidden]");
+}
+
+function fail(): never { throw new Error("unsafe history path"); }
+function same(a: Stats, b: Stats): boolean { return a.dev === b.dev && a.ino === b.ino; }
+function close(fd: number | undefined): void { if (fd !== undefined) { try { closeSync(fd); } catch { /* No native paths in logs. */ } } }
+function optionalStat(path: string): Stats | undefined {
+  try { return lstatSync(path); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return; throw error; }
+}
+interface Location { cwd: string; directory: string; cwdStat: Stats; directoryStat: Stats; check(path: string): void }
+function location(options: HistoryOptions, create: boolean): Location {
+  const rawCwd = resolve(options.defaultCwd), cwd = realpathSync(rawCwd);
+  const roots = options.allowedRoots.map(root => canonicalPath(root));
+  const lexicalRoots = [...options.allowedRoots.map(root => resolve(root)), ...roots];
+  const states = [resolve(options.stateFile), canonicalPath(options.stateFile)];
+  const check = (path: string) => {
+    const canonical = canonicalPath(path);
+    if (!roots.some(root => within(canonical, root)) || !lexicalRoots.some(root => within(resolve(path), root))) fail();
+    // Check every lexical and canonical ancestor: a sensitive directory can have an innocuous child name.
+    for (const name of [resolve(path), canonical]) {
+      for (let part = name;; part = dirname(part)) {
+        if (isSensitivePath(part) || states.some(state => part === state || part.startsWith(state + "."))) fail();
+        if (dirname(part) === part) break;
+      }
+    }
+  };
+  check(rawCwd); check(cwd);
+  if (states.some(state => within(state, rawCwd) || within(state, cwd))) fail();
+  const cwdStat = lstatSync(cwd);
+  if (!cwdStat.isDirectory() || cwdStat.isSymbolicLink()) fail();
+  const directory = resolve(cwd, "history");
+  check(resolve(rawCwd, "history")); check(directory);
+  if (!optionalStat(directory) && create) mkdirSync(directory, { mode: 0o700 });
+  const directoryStat = lstatSync(directory);
+  if (!directoryStat.isDirectory() || directoryStat.isSymbolicLink() || realpathSync(directory) !== directory) fail();
+  return { cwd, directory, cwdStat, directoryStat, check };
+}
+function verifyLocation(loc: Location): void {
+  if (realpathSync(loc.cwd) !== loc.cwd || !same(lstatSync(loc.cwd), loc.cwdStat) ||
+    realpathSync(loc.directory) !== loc.directory || !same(lstatSync(loc.directory), loc.directoryStat) ||
+    lstatSync(loc.directory).isSymbolicLink()) fail();
+  loc.check(loc.directory);
+}
+function verifyFile(loc: Location, path: string, fd: number, before?: Stats): Stats {
+  verifyLocation(loc); loc.check(path);
+  const stat = fstatSync(fd), after = lstatSync(path);
+  if (!stat.isFile() || stat.nlink !== 1 || !after.isFile() || after.isSymbolicLink() ||
+    (before && !same(stat, before)) || !same(stat, after) || realpathSync(path) !== path) fail();
+  return stat;
+}
+function limitText(text: string, maximum: number): string {
+  let end = 0, count = 0;
+  for (const char of text) { if (count++ >= maximum) break; end += char.length; }
+  return text.slice(0, end);
+}
+
+/** Best effort, synchronous, and never uses entry.cwd as an output destination. */
+export function appendHistory(options: HistoryOptions, entry: HistoryEntry): void {
+  if (options.historyArchiveEnabled === false) return;
+  let fd: number | undefined, directoryFd: number | undefined;
+  try {
+    if (!entry.text.trim()) return;
+    const redacted = redactHistory(entry.text), text = limitText(redacted, MAX_HISTORY_TEXT_CHARACTERS);
+    if (!text.trim()) return;
+    const now = options.now ?? new Date(), ts = now.toISOString();
+    const month = `${String(now.getFullYear()).padStart(4, "0")}-${String(now.getMonth() + 1).padStart(2, "0")}`;
+    if (!monthName.test(month)) fail();
+    const loc = location(options, true), path = resolve(loc.directory, month + ".jsonl");
+    loc.check(path); verifyLocation(loc);
+    directoryFd = openSync(loc.directory, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    if (!same(fstatSync(directoryFd), loc.directoryStat) || !fstatSync(directoryFd).isDirectory()) fail();
+    verifyLocation(loc); fchmodSync(directoryFd, 0o700);
+    const before = optionalStat(path);
+    if (before && (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1)) fail();
+    fd = openSync(path, constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
+    verifyFile(loc, path, fd, before); fchmodSync(fd, 0o600); verifyFile(loc, path, fd, before);
+    const record = { ts, role: entry.role, chatKey: entry.chatKey,
+      ...(entry.threadId !== undefined ? { threadId: entry.threadId } : {}),
+      ...(entry.sessionId ? { sessionId: entry.sessionId } : {}), ...(entry.cwd ? { cwd: entry.cwd } : {}), kind: entry.kind, text,
+      ...(text !== redacted ? { truncated: true } : {}) };
+    writeFileSync(fd, JSON.stringify(record) + "\n", "utf8");
+  } catch { try { log("history_write_failed"); } catch { /* Logging cannot break the chat either. */ } }
+  finally { close(fd); close(directoryFd); }
+}
+
+interface Query { month?: string; regex?: RegExp; keyword?: string }
+function parseQuery(raw: string): Query | HistorySearchResult {
+  let query = raw.trim(), month: string | undefined;
+  if (!query) return { kind: "usage" };
+  const prefix = /^(\d{4}-\d{2})(?:\s+|$)/.exec(query);
+  if (prefix) {
+    if (!monthName.test(prefix[1]!)) return { kind: "usage" };
+    month = prefix[1]; query = query.slice(prefix[0].length).trim();
+  }
+  if (!query) return { kind: "usage" };
+  if (!query.startsWith("/")) return { month, keyword: query.toLowerCase() };
+  const match = /^\/([\s\S]*)\/(i?)$/.exec(query);
+  if (!match || Array.from(match[1]!).length > 120 || !safeRegex(match[1]!)) return { kind: "invalid-regex" };
+  try { return { month, regex: new RegExp(match[1]!, "iu") }; } catch { return { kind: "invalid-regex" }; }
+}
+// Intentionally conservative: no quantified groups, lookaround/backreferences, or repeated variable quantifiers.
+// This rejects nested/ambiguous repetition rather than trying to prove arbitrary JavaScript regexes safe.
+function safeRegex(pattern: string): boolean {
+  let inClass = false, variable = 0, quantifiers = 0, previous = "";
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i]!;
+    if (ch === "\\") {
+      const next = pattern[++i];
+      if (!inClass && next && /[1-9k]/.test(next)) return false;
+      previous = "atom"; continue;
+    }
+    if (ch === "[" && !inClass) { inClass = true; continue; }
+    if (ch === "]" && inClass) { inClass = false; previous = "atom"; continue; }
+    if (inClass) continue;
+    if (ch === "(" && pattern[i + 1] === "?" && pattern[i + 2] !== ":") return false;
+    if (ch === "?" && pattern[i - 1] === "(" && pattern[i + 1] === ":") continue;
+    if ("*+?{".includes(ch)) {
+      if (previous === ")" || previous === "quantifier") return false;
+      if (++quantifiers > 8) return false;
+      if (ch === "{") {
+        const bound = /^\{(\d+)(?:,(\d*))?\}/.exec(pattern.slice(i));
+        if (!bound || Number(bound[1]) > 100 || (bound[2] !== undefined && (!bound[2] || Number(bound[2]) > 100))) return false;
+        if (bound[2] !== undefined && ++variable > 1) return false;
+        i += bound[0].length - 1;
+      } else if (++variable > 1) return false;
+      previous = "quantifier";
+    } else previous = ch;
+  }
+  return true;
+}
+interface Row extends HistoryEntry { ts: string; file: string; line: number }
+function parseRow(line: string, file: string, number: number): Row | undefined {
+  try {
+    const row = JSON.parse(line) as Partial<Row> | null;
+    if (!row || typeof row !== "object" || typeof row.ts !== "string" || !Number.isFinite(Date.parse(row.ts)) ||
+      !["user", "assistant"].includes(row.role ?? "") || typeof row.chatKey !== "string" ||
+      !["message", "async", "partial"].includes(row.kind ?? "") || typeof row.text !== "string" || !row.text.trim() ||
+      (row.sessionId !== undefined && typeof row.sessionId !== "string") ||
+      (row.threadId !== undefined && (!Number.isSafeInteger(row.threadId) || row.threadId <= 0))) return;
+    return { ...row, text: limitText(redactHistory(row.text), MAX_HISTORY_TEXT_CHARACTERS), file, line: number } as Row;
+  } catch { return; }
+}
+function excerpt(text: string, offset: number, length: number): string {
+  const chars = Array.from(text), at = Array.from(text.slice(0, offset)).length;
+  const start = Math.max(0, Math.min(at - Math.floor(length / 3), chars.length - length));
+  return (start ? "…" : "") + chars.slice(start, start + length).join("") + (start + length < chars.length ? "…" : "");
+}
+function sameConversation(a: Row, b: Row): boolean {
+  return a.sessionId ? a.sessionId === b.sessionId : !b.sessionId && a.chatKey === b.chatKey;
+}
+
+/** Read-only search; unsafe, missing and malformed archives are simply ignored. */
+export function searchHistory(options: HistoryOptions, rawQuery: string): HistorySearchResult {
+  const query = parseQuery(rawQuery);
+  if ("kind" in query) return query;
+  const result: Extract<HistorySearchResult, { kind: "ok" }> = { kind: "ok", matches: [], hasMore: false, budgetReached: false };
+  try {
+    const loc = location(options, false);
+    const names = readdirSync(loc.directory).filter(name => archiveName.test(name) && (!query.month || name === query.month + ".jsonl")).sort().reverse();
+    const rows: Array<Row | undefined> = [];
+    let files = 0, bytes = 0;
+    for (const name of names) {
+      let fd: number | undefined;
+      try {
+        verifyLocation(loc);
+        const path = resolve(loc.directory, name); loc.check(path);
+        const before = lstatSync(path);
+        if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1) continue;
+        if (files >= MAX_HISTORY_FILES || bytes >= MAX_HISTORY_BYTES) { result.budgetReached = true; break; }
+        fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+        const stat = verifyFile(loc, path, fd, before);
+        files++;
+        const size = Math.min(stat.size, MAX_HISTORY_BYTES - bytes), start = stat.size - size;
+        if (start > 0) result.budgetReached = true;
+        const buffer = Buffer.alloc(size);
+        let read = 0;
+        while (read < size) {
+          const count = readSync(fd, buffer, read, size - read, start + read);
+          if (!count) break;
+          read += count; bytes += count;
+        }
+        verifyFile(loc, path, fd, before);
+        const lines = buffer.subarray(0, read).toString("utf8").split("\n");
+        // A budget-limited tail can start inside JSON or a UTF-8 sequence; never parse that fragment.
+        if (start > 0) lines[0] = "";
+        if (lines.at(-1) === "") lines.pop();
+        for (let i = lines.length - 1; i >= 0; i--) rows.push(parseRow(lines[i]!, name, start > 0 ? 0 : i + 1));
+      } catch { rows.push(undefined); /* Unsafe files also break adjacency. */ }
+      finally { close(fd); }
+    }
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i]; if (!row) continue;
+      const at = query.regex ? query.regex.exec(row.text)?.index ?? -1 : row.text.toLowerCase().indexOf(query.keyword!);
+      if (at < 0) continue;
+      if (result.matches.length >= MAX_HISTORY_MATCHES) { result.hasMore = true; break; }
+      // Skip interleaved conversations, but never cross files, malformed rows, or a same-role neighbor.
+      const neighbor = (direction: number): Row | undefined => {
+        for (let index = i + direction; index >= 0 && index < rows.length; index += direction) {
+          const other = rows[index];
+          if (!other || other.file !== row.file) return;
+          if (sameConversation(row, other)) return other.role !== row.role ? other : undefined;
+        }
+      };
+      const preferred = row.role === "user" ? -1 : 1;
+      const context = neighbor(preferred) ?? neighbor(-preferred);
+      result.matches.push({ ts: row.ts, role: row.role, chatKey: row.chatKey, threadId: row.threadId,
+        sessionId: row.sessionId, kind: row.kind, excerpt: excerpt(row.text, at, 200),
+        ...(context ? { contextRole: context.role, contextExcerpt: excerpt(context.text, 0, 100) } : {}),
+        file: row.file, ...(row.line ? { line: row.line } : {}) });
+    }
+  } catch { /* Missing/unsafe archive paths are not errors in the chat UI. */ }
+  return result;
+}

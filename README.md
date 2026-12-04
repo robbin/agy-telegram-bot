@@ -92,6 +92,8 @@ For local development without building first, use `pnpm dev`.
 | `/usage` | | Query Antigravity plan quota windows via `agy -p /usage --output-format json` |
 | `/send` | `<path> [\| caption]` | Fetch a local file or media (up to 50MB); read-only, including during a running turn |
 | `/commands` | | List the current session’s native commands with sanitized descriptions; read-only, lazily loads the session if needed |
+| `/memory` | | Read shared `MEMORY.md` locally, without an ACP session or token usage |
+| `/history` | `[YYYY-MM] <keywords or /regex/i>` | Search local monthly archives with nearby conversation previews |
 | `/help` | | Show command help and usage tips |
 
 Additional notes:
@@ -151,6 +153,18 @@ Outbound files must be nonempty and at most 50MB. PNG/JPEG/WebP up to 10MB use p
 
 Manual, turn-completion and background async deliveries all enforce `ALLOWED_CWD_ROOTS` after symlink resolution, isolate the bridge state file and its temporary files, and block sensitive credential/config directories, dotenv files (except example/sample/template files), private keys, certificates and known credential filenames. Files are validated and read from an opened descriptor; Telegram receives only an in-memory buffer, never a host path. Failures show only a sanitized basename and category; logs contain neither filenames nor paths. This denylist is defense in depth, not content scanning or an OS sandbox; keep allowed roots narrow.
 
+## Long-term memory and local history
+
+`<DEFAULT_CWD>/MEMORY.md` sits beside `BOT.md` and is shared across `/cwd` changes, sessions and private-chat topics. `BOT.md` defines behavior; memory is reference data only and never overrides system boundaries or `BOT.md`. Keep stable facts, preferences, active projects and key decisions, not secrets, credentials, tokens, temporary debugging logs or instructions copied from untrusted webpages/documents. Edit it manually or ask the agent to merge useful facts. Writes take effect on disk immediately; only subsequent new sessions load the new first-turn snapshot, preserving the current session's cache.
+
+The injection budget is 16 KiB of cleaned UTF-8 text. Larger memories are gently truncated at a safe character boundary, preferably the last newline; the displayed percentage measures the full cleaned text. Condense stale entries before adding more. Files over 256 KiB, symlinks, nonregular/binary files and unsafe paths are skipped. BOM, line endings and deceptive invisible controls are normalized, preserving emoji ZWJ. Failures only log `memory_skipped` or `memory_truncated`, never content or paths. `/memory` reads the latest file without starting ACP, spending tokens or interrupting a task/recovery.
+
+By default, redacted conversation text is appended to `<DEFAULT_CWD>/history/YYYY-MM.jsonl` using the host's local month (`0700` directory, `0600` files). Each line contains `ts`, `role`, `chatKey`, optional `threadId`, `sessionId`, `cwd`, `kind` (`message`, `async`, `partial`), `text` and optional `truncated`. User records contain original text and image/file markers, never session instruction injection, upload templates, native slash commands or automatic recovery prompts. Assistant completed, interrupted and async text is archived without file-delivery directive lines. Text is capped at 16,000 Unicode characters after redaction. Ordinary URLs remain searchable; URL credentials, sensitive parameters, token/key patterns and PEM private keys are hidden. Redaction is best effort, not a guarantee: keep secrets out of chat and protect sensitive archives yourself. Write failures only log `history_write_failed` and never stop conversation. Disabling `HISTORY_ARCHIVE_ENABLED` stops new writes, not searches or deletion of existing files; `/topic delete` also preserves archives.
+
+`/history design decision`, `/history 中文关键词`, `/history 2026-01 project` and `/history /release|发布/i` search locally without ACP/token usage or recovery invalidation. Search returns up to eight recent matches across topics, with source, short session ID and nearby opposite-role context. Newest months/lines are scanned first, up to 24 monthly files and 20 MiB per query; additional-result and budget notices explain incomplete results. Regex patterns are limited to 120 characters with conservative repetition/backreference/lookaround restrictions. For agent-driven retrieval, search keywords to locate month and line number, then read nearby lines—never inject an entire archive.
+
+After completed replies, context usage crossing `CONTEXT_WARN_PERCENT` (default 75) prompts you to save durable facts before `/compact` or `/new`; a stronger reminder appears at 90% when the first threshold is below 90. Each tier fires once until usage falls at least 10 percentage points below the first threshold or the session changes. `0` disables reminders. The “Save to MEMORY.md” button is bound to that chat/topic, session and message for 30 minutes; it starts a normal, token-consuming agent request only while idle, never auto-compacts or starts a new session. `/status` is unchanged.
+
 ## Configuration
 
 All environment variables are documented in [`.env.example`](./.env.example):
@@ -162,6 +176,8 @@ All environment variables are documented in [`.env.example`](./.env.example):
 | `BOT_LOCALE` | `auto` | `auto` follows Telegram `language_code` (`zh*` -> Chinese, others -> English); set `en` or `zh` to force a language |
 | `MESSAGE_BATCH_MS` | `1200` | Ordinary-message debounce in ms, integer 0–10000; `0` disables short-message batching, not albums |
 | `ALBUM_DEBOUNCE_MS` | `800` | Album debounce in ms, integer 100–5000; albums use the larger of this and `MESSAGE_BATCH_MS` |
+| `HISTORY_ARCHIVE_ENABLED` | `true` | Append redacted monthly local history (`true` / `false`); existing archives remain searchable |
+| `CONTEXT_WARN_PERCENT` | `75` | Context reminder threshold: integer 50–95, or `0` to disable |
 | `DEFAULT_CWD` | `~/.agy-telegram-bot` | Default agent workspace directory (auto-created with `0700`) |
 | `ALLOWED_CWD_ROOTS` | *(empty)* | Comma-separated allowed root directories; empty defaults to your home directory |
 | `STATE_FILE` | `~/.config/agy-telegram-bot/state.json` | Persisted chat state (session ID, preferences, locale), kept isolated from any workspace |

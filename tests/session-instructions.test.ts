@@ -6,7 +6,7 @@ import { execFileSync } from "node:child_process";
 import { dirname, resolve } from "node:path";
 import type { Message } from "grammy/types";
 import { BOT_INSTRUCTIONS_FILENAME, MAX_BOT_INSTRUCTIONS_BYTES, BUILTIN_SESSION_INSTRUCTIONS,
-  loadCustomBotInstructions, buildSessionInstructions, applySessionInstructions } from "../src/bridge/instructions.js";
+  loadCustomBotInstructions, buildSessionInstructions, applySessionInstructions, memoryInstructions } from "../src/bridge/instructions.js";
 import { SessionManager } from "../src/bridge/session-manager.js";
 import { StateStore } from "../src/bridge/state-store.js";
 import { RpcAcpClient } from "../src/acp/client.js";
@@ -22,7 +22,7 @@ import { mockTelegram } from "./telegram-helpers.js";
 
 const header = "[Telegram Bridge Session Instructions]";
 const customHeader = "[Custom Bot Instructions (BOT.md)]";
-const builtin = header + "\n" + BUILTIN_SESSION_INSTRUCTIONS + "\n[End Telegram Bridge Session Instructions]";
+const builtin = (cwd: string) => header + "\n" + BUILTIN_SESSION_INSTRUCTIONS + "\n\n" + memoryInstructions(cwd) + "\n[End Telegram Bridge Session Instructions]";
 const prompts = (h: { sent: JsonRpcMessage[] }) => h.sent.filter(f => f.method === "session/prompt")
   .map(f => (f.params as { prompt: PromptContentBlock[] }).prompt);
 const promptText = (h: { sent: JsonRpcMessage[] }, index = 0) => prompts(h)[index]!.filter(b => b.type === "text").map(b => b.text).join("\n");
@@ -53,7 +53,7 @@ test("SessionManager defaults to enabled without the optional config field", asy
   const h = setup(t); await h.manager.dispose();
   const fresh = restarted(t, h, true);
   await fresh.manager.prompt("1", "hello");
-  assert.equal(promptText(fresh), builtin + "\n\nhello");
+  assert.equal(promptText(fresh), builtin(h.cwd) + "\n\nhello");
   assert.equal(pending(fresh.manager), undefined);
 });
 for (const content of [undefined, "", " \uFEFF\r\n\t "]) test("missing/blank BOT.md silently injects only builtin: " + JSON.stringify(content), async t => {
@@ -62,7 +62,7 @@ for (const content of [undefined, "", " \uFEFF\r\n\t "]) test("missing/blank BOT
   if (content !== undefined) writeFileSync(resolve(h.cwd, BOT_INSTRUCTIONS_FILENAME), content);
   assert.deepEqual(loadCustomBotInstructions(instructionsOptions(h)), { kind: "missing" });
   await h.manager.prompt("1", "hello");
-  assert.equal(promptText(h), builtin + "\n\nhello");
+  assert.equal(promptText(h), builtin(h.cwd) + "\n\nhello");
   assert.ok(!promptText(h).includes(customHeader));
   for (const phrase of ["[[send-file:", "Telegram private-chat", "10 MB", "50 MB", "10 files", "outside fenced code blocks",
     "file://", "final artifacts", "intermediate drafts", "logs", "unrequested scripts", "sensitive/credential"])
@@ -76,7 +76,7 @@ test("BOT.md BOM/newlines normalize once; snapshot is frozen until /new", async 
   assert.deepEqual(loadCustomBotInstructions(instructionsOptions(h)), { kind: "ok", text: expected });
   const first = buildSessionInstructions(instructionsOptions(h));
   assert.equal(first.customSkipped, false);
-  assert.equal(first.text, header + "\n" + BUILTIN_SESSION_INSTRUCTIONS + "\n\n" + customHeader + "\n" + expected + "\n[End Telegram Bridge Session Instructions]");
+  assert.equal(first.text, header + "\n" + BUILTIN_SESSION_INSTRUCTIONS + "\n\n" + memoryInstructions(h.cwd) + "\n\n" + customHeader + "\n" + expected + "\n[End Telegram Bridge Session Instructions]");
   await h.manager.prompt("1", "first"); await idle(h.manager);
   writeFileSync(path, "NEW RULES");
   await h.manager.prompt("1", "second"); await idle(h.manager);
@@ -118,7 +118,7 @@ for (const reset of ["disconnect", "restart"]) test("pending survives before-fir
   if (reset === "disconnect") await h.client.forceReset("test_reset");
   else { await h.manager.dispose(); active = restarted(t, h); }
   await active.manager.prompt("1", "first"); await idle(active.manager);
-  assert.equal(promptText(active), builtin + "\n\nfirst");
+  assert.equal(promptText(active), builtin(h.cwd) + "\n\nfirst");
   assert.equal(new StateStore(h.stateFile).get("1")?.sessionInstructionsPending, undefined);
   if (reset === "disconnect") await h.client.forceReset("test_reset");
   else { await active.manager.dispose(); active = restarted(t, h); }
@@ -131,14 +131,14 @@ for (const command of ["/swarm build", "/compact"]) test("native command preserv
   assert.equal(await h.manager.nativeCommand("1", command), true); await idle(h.manager);
   assert.equal(promptText(h), command); assert.equal(pending(h.manager), true);
   assert.equal(new StateStore(h.stateFile).get("1")?.sessionInstructionsPending, true);
-  await h.manager.prompt("1", "hello"); assert.equal(promptText(h, 1), builtin + "\n\nhello");
+  await h.manager.prompt("1", "hello"); assert.equal(promptText(h, 1), builtin(h.cwd) + "\n\nhello");
 });
 for (const command of ["/compact", "/COMPACT summarize\nplease"]) test("direct compact prompt also preserves pending: " + command, async t => {
   const h = setup(t, { sessionInstructions: true });
   await h.manager.prompt("1", command); await idle(h.manager);
   assert.equal(promptText(h), command); assert.equal(pending(h.manager), true);
   await h.manager.prompt("1", "/compactly ordinary text");
-  assert.equal(promptText(h, 1), builtin + "\n\n/compactly ordinary text");
+  assert.equal(promptText(h, 1), builtin(h.cwd) + "\n\n/compactly ordinary text");
 });
 test("applySessionInstructions copies only changed blocks and retains leading image order", () => {
   const image: PromptContentBlock = { type: "image", data: "a", mimeType: "image/png" };
@@ -162,7 +162,7 @@ for (const count of [1, 2]) test("Telegram first photo/album preserves image ord
   await h.media(photo("one", 10)); await until(() => prompts(h).length === 1);
   assert.deepEqual(prompts(h)[0], [
     ...["one", ...(count === 2 ? ["two"] : [])].map(value => ({ type: "image", data: Buffer.from(value).toString("base64"), mimeType: "image/jpeg" })),
-    { type: "text", text: builtin + "\n\n" + text("zh", count === 1 ? "imagePrompt" : "imagesPrompt", { count }) },
+    { type: "text", text: builtin(h.cwd) + "\n\n" + text("zh", count === 1 ? "imagePrompt" : "imagesPrompt", { count }) },
   ]);
 });
 test("Telegram first document preserves saved path, metadata and caption", async t => {
@@ -171,7 +171,7 @@ test("Telegram first document preserves saved path, metadata and caption", async
   await h.media({ document: { file_id: "doc", file_unique_id: "doc", mime_type: "text/plain", file_name: "note.txt" }, caption: "read this" });
   const directory = resolve(h.cwd, ".telegram-uploads"), path = resolve(directory, readdirSync(directory)[0]!);
   assert.equal(readFileSync(path, "utf8"), "file data");
-  assert.equal(promptText(h), builtin + "\n\nread this\n\n" + documentPrompt("zh", path, "text/plain", 9));
+  assert.equal(promptText(h), builtin(h.cwd) + "\n\nread this\n\n" + documentPrompt("zh", path, "text/plain", 9));
 });
 for (const kind of ["quote", "forward"]) test("Telegram first context message retains its exact formatted body: " + kind, async t => {
   const h = mockTelegram(t, {}, "phase2", { sessionInstructions: true, messageBatchMs: 0, languageCode: "en" });
@@ -180,7 +180,7 @@ for (const kind of ["quote", "forward"]) test("Telegram first context message re
   } : { forward_origin: { type: "hidden_user", sender_user_name: "Ada", date: 1704067200 } }) };
   const context = extractMessageContext(body as Partial<Message>, { locale: "en", botId: 42 });
   await h.media(body);
-  assert.equal(promptText(h), builtin + "\n\n" + applyMessageContext(body.text, context));
+  assert.equal(promptText(h), builtin(h.cwd) + "\n\n" + applyMessageContext(body.text, context));
 });
 test("mixed first batch preserves document metadata and image order; steering never reinjects", async t => {
   const h = setup(t, { sessionInstructions: true });
@@ -191,7 +191,7 @@ test("mixed first batch preserves document metadata and image order; steering ne
   const directory = resolve(h.cwd, ".telegram-uploads"), path = resolve(directory, readdirSync(directory)[0]!);
   assert.deepEqual(prompts(h)[0], [
     ...images.map(image => ({ type: "image", data: image.data.toString("base64"), mimeType: image.mimeType })),
-    { type: "text", text: builtin + "\n\nreview all\n\n" + documentPrompt("en", path, "text/plain", 3) },
+    { type: "text", text: builtin(h.cwd) + "\n\nreview all\n\n" + documentPrompt("en", path, "text/plain", 3) },
   ]);
   assert.deepEqual(structuredClone(batch), original);
   await h.manager.prompt("1", "steer"); assert.equal(promptText(h, 1), "steer");
@@ -201,7 +201,7 @@ test("image-only first prompt prepends text without mutating the caller array", 
   const blocks: PromptContentBlock[] = [{ type: "image", data: "aGVsbG8=", mimeType: "image/png" }];
   Object.freeze(blocks); Object.freeze(blocks[0]);
   await h.manager.prompt("1", blocks);
-  assert.deepEqual(prompts(h)[0], [{ type: "text", text: builtin }, ...blocks]); assert.equal(blocks.length, 1);
+  assert.deepEqual(prompts(h)[0], [{ type: "text", text: builtin(h.cwd) }, ...blocks]); assert.equal(blocks.length, 1);
 });
 test("explicitly disabled session instructions keep fixture prompts unchanged", async t => {
   const h = setup(t, { sessionInstructions: false });
@@ -216,7 +216,7 @@ test("Canceling rejection cannot consume pending; next ordinary message still in
   await assert.rejects(h.manager.prompt("1", "rejected"), (e: unknown) => e instanceof UiError && e.code === UiErrorCode.Canceling);
   assert.equal(pending(h.manager), true); assert.equal(prompts(h).length, 1);
   turn.canceling = false; await h.manager.cancel("1");
-  await h.manager.prompt("1", "accepted"); assert.equal(promptText(h, 1), builtin + "\n\naccepted");
+  await h.manager.prompt("1", "accepted"); assert.equal(promptText(h, 1), builtin(h.cwd) + "\n\naccepted");
 });
 for (const batch of [false, true]) test("upload save failure leaves pending intact: batch=" + batch, async t => {
   const h = setup(t, { sessionInstructions: true }); await h.manager.newSession("1");
@@ -225,7 +225,7 @@ for (const batch of [false, true]) test("upload save failure leaves pending inta
   await assert.rejects(batch ? h.manager.submitBatch("1", { images: [], documents: [file] }) :
     h.manager.document("1", file.data, file.name, file.mimeType), (e: unknown) => e instanceof UiError && e.code === UiErrorCode.UploadFailed);
   assert.equal(pending(h.manager), true); assert.equal(prompts(h).length, 0);
-  unlinkSync(path); await h.manager.prompt("1", "hello"); assert.equal(promptText(h), builtin + "\n\nhello");
+  unlinkSync(path); await h.manager.prompt("1", "hello"); assert.equal(promptText(h), builtin(h.cwd) + "\n\nhello");
 });
 test("synchronous dispatch failure retains pending; persistence failure is safely logged and never reinjects in memory", async t => {
   const h = setup(t, { sessionInstructions: true }); await h.manager.newSession("1");
@@ -234,7 +234,7 @@ test("synchronous dispatch failure retains pending; persistence failure is safel
   const logs: string[] = []; t.mock.method(console, "log", (value: unknown) => logs.push(String(value)));
   t.mock.method(h.store, "set", () => { throw new Error("private host path"); });
   await h.manager.prompt("1", "sent"); await idle(h.manager);
-  assert.equal(pending(h.manager), undefined); assert.equal(promptText(h), builtin + "\n\nsent");
+  assert.equal(pending(h.manager), undefined); assert.equal(promptText(h), builtin(h.cwd) + "\n\nsent");
   await h.manager.prompt("1", "next"); assert.equal(promptText(h, 1), "next");
   assert.deepEqual(logs.map(line => JSON.parse(line).event), ["state_invalid"]);
   assert.ok(!logs.join("").includes("private"));
@@ -255,7 +255,7 @@ for (const consumed of [false, true]) test("silent auto-recovery bypasses instru
   await idle(h.manager);
   assert.equal(pending(h.manager), consumed ? undefined : true);
   await h.manager.prompt("1", "next");
-  assert.equal(promptText(h, prompts(h).length - 1), consumed ? "next" : builtin + "\n\nnext");
+  assert.equal(promptText(h, prompts(h).length - 1), consumed ? "next" : builtin(h.cwd) + "\n\nnext");
 });
 
 test("safe in-root symlink, UTF-8 byte limit and ENOTDIR missing behavior", t => {
@@ -285,7 +285,7 @@ for (const kind of unsafe) test("unsafe BOT.md skipped with closed log and built
   assert.deepEqual(loadCustomBotInstructions(instructionsOptions(h)), { kind: "skipped" });
   assert.equal(buildSessionInstructions(instructionsOptions(h)).customSkipped, true);
   await h.manager.prompt("1", "hello"); await idle(h.manager);
-  assert.equal(promptText(h), builtin + "\n\nhello");
+  assert.equal(promptText(h), builtin(h.cwd) + "\n\nhello");
   assert.equal(logs.length, 1); const entry = JSON.parse(logs[0]!);
   assert.deepEqual(Object.keys(entry).sort(), ["event", "time"]); assert.equal(entry.event, "bot_instructions_skipped");
   assert.ok(!logs.join("").includes(h.root)); assert.ok(!logs.join("").includes("DO_NOT_ECHO"));

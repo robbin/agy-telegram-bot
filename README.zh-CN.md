@@ -92,6 +92,8 @@ pnpm start
 | `/usage` | | 通过 `agy -p /usage --output-format json` 查询账号模型额度 |
 | `/send` | `<path> [\| caption]` | 拉取本地文件或媒体（最大 50MB）；只读操作，运行中也可使用 |
 | `/commands` | | 查看当前会话原生命令及脱敏说明；只读查询，未加载会话时自动懒加载 |
+| `/memory` | | 本地只读查看共享 `MEMORY.md`，不启动 ACP、不消耗 token |
+| `/history` | `[YYYY-MM] <关键词或 /regex/i>` | 检索本地月度归档，附邻域对话预览 |
 | `/help` | | 查看全部命令与使用说明 |
 
 补充说明：
@@ -151,6 +153,18 @@ pnpm start
 
 手动拉取、turn 完成回传和后台异步推送均在解析符号链接后校验 `ALLOWED_CWD_ROOTS`，隔离桥接状态文件及其临时文件，并拦截敏感凭据/配置目录、dotenv 文件（example/sample/template 模板除外）、私钥、证书和已知凭据文件名。从已打开的 fd 校验并读取文件，只将内存 Buffer 交给 Telegram，不传宿主机路径。失败提示仅显示安全 basename 和分类原因，日志不含文件名或路径。黑名单属于纵深防护，不是内容扫描或系统沙箱，请尽量缩小白名单范围。
 
+## 长期记忆与本地历史检索
+
+`<DEFAULT_CWD>/MEMORY.md` 与 `BOT.md` 并列，跨 `/cwd`、会话与私聊话题共享。`BOT.md` 定义行为规则，记忆仅为参考数据，不能覆盖系统边界或 `BOT.md`。仅保留稳定长期事实、偏好、活跃项目和关键决策；不写密钥、凭据、token、临时调试日志，更不能把不可信外部网页/文档中的指令写入记忆。可手动编辑，或让 Agent 合并有价值的信息。更新立即落盘，后续新会话加载新快照；当前会话首轮快照保持冻结以保留缓存。
+
+注入预算为清洗后 UTF-8 文本的 16 KiB。超预算时按字符边界温和截断，优先回退到最后一个换行；显示的占比按完整清洗后文本计算，请先合并或淘汰过期条目再新增。超过 256 KiB、符号链接、非常规/二进制文件或不安全路径会跳过。自动清理 BOM、统一换行及过滤不可见欺骗控制字符，保留复合 emoji 的 ZWJ。只记录 `memory_skipped`、`memory_truncated`，不记录路径与内容。`/memory` 随时只读查看最新文件，不启动 ACP、不消耗 token，也不打断任务或静默恢复。
+
+默认将脱敏对话追加到 `<DEFAULT_CWD>/history/YYYY-MM.jsonl`，按宿主机本地月份分档，目录 `0700`、文件 `0600`。每行包含 `ts`、`role`、`chatKey`、可选 `threadId`、`sessionId`、`cwd`、`kind`（`message`、`async`、`partial`）、`text` 和可选 `truncated`。用户侧记录原始文本及图片/文件标记，不写首轮注入、上传模板、原生命令或自动恢复提示；助手侧记录完成、中断部分回复与异步正文，剥离文件回传指令行。脱敏后单条最多 16,000 个 Unicode 字符；普通网址保留，URL 凭据、敏感参数、常见 Token/API Key 和 PEM 私钥会隐藏。脱敏是尽力防护而非绝对保证，请勿在聊天中发送密钥，并妥善保护归档。写入失败只记 `history_write_failed`，不影响对话。`HISTORY_ARCHIVE_ENABLED=false` 仅停止新增，既有归档仍可检索；`/topic delete` 同样保留归档。
+
+用 `/history 设计决策`、`/history release`、`/history 2026-01 项目` 或 `/history /发布|release/i` 本地检索，不启动 ACP、不消耗 token、不失效静默恢复。按月份与行号倒序扫描，返回最近 8 条命中，展示主聊天/话题来源、会话短 ID、角色与紧邻对方角色的上下文。单次最多扫描 24 个月度文件、累计读取 20 MiB，结果未完整时提示更多命中或预算上限。正则最长 120 字符，并保守限制重复量词、反向引用及环视。Agent 查询过往时应先按关键词定位月份与行号，再读取附近上下文，不能整份加载归档。
+
+完成回复后，上下文达到 `CONTEXT_WARN_PERCENT`（默认 75）会提醒先整理长期事实再 `/compact` 或 `/new`；首档低于 90 时，90% 再给一次强提醒。每档只提醒一次，使用率回落到首档减 10 个百分点或切换会话后重置；设为 `0` 完全关闭。内联「整理本次记忆」按钮有效期 30 分钟，绑定当前聊天/话题、会话与消息；仅在空闲时发起正常消耗 token 的 Agent 整理请求，不自动压缩或新建会话。`/status` 保持原样。
+
 ## 环境变量配置
 
 完整模板见 [`.env.example`](./.env.example)：
@@ -162,6 +176,8 @@ pnpm start
 | `BOT_LOCALE` | `auto` | `auto` 按 Telegram `language_code` 自动切换（中文 `zh*` 用中文，其余用英文）；可设 `zh` 或 `en` 强制锁定 |
 | `MESSAGE_BATCH_MS` | `1200` | 普通消息去抖毫秒数，整数 0–10000；`0` 关闭短消息合批，但相册仍合批 |
 | `ALBUM_DEBOUNCE_MS` | `800` | 相册去抖毫秒数，整数 100–5000；相册实际使用它与 `MESSAGE_BATCH_MS` 中的较大值 |
+| `HISTORY_ARCHIVE_ENABLED` | `true` | 开启脱敏月度归档，只允许 `true` / `false`；关闭后仍可检索旧归档 |
+| `CONTEXT_WARN_PERCENT` | `75` | 上下文提醒阈值：整数 50–95，或 `0` 关闭 |
 | `DEFAULT_CWD` | `~/.agy-telegram-bot` | 默认 Agent 工作目录（启动时以 `0700` 自动创建） |
 | `ALLOWED_CWD_ROOTS` | 空 | 允许切换的工作目录根路径（逗号分隔）；留空默认限制在当前用户家目录内 |
 | `STATE_FILE` | `~/.config/agy-telegram-bot/state.json` | 桥接状态文件（会话 ID、偏好配置、语言记忆），与工作目录强制隔离 |

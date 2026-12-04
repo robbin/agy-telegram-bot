@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
 import { z } from "zod";
-import { commands, help, messages, resolveLocale, t as text, UiError, UiErrorCode, formatUiError, formatCardStatus,
+import { commands, help, messages, resolveLocale, t as text, UiError, UiErrorCode, formatUiError, formatCardStatus, memoryConsolidationPrompt,
   type Locale, type MessageKey, type CardStatus } from "../src/i18n.js";
 import { loadConfig } from "../src/config.js";
 import { StateStore } from "../src/bridge/state-store.js";
@@ -66,7 +66,8 @@ test("dictionaries cover all keys, matching placeholders and all structured erro
     }
     assert.equal(formatUiError("https://secret.invalid/token" as UiErrorCode, locale), text(locale, "genericError"));
     assert.ok(text(locale, "genericError").includes(locale === "zh" ? "请在宿主机终端运行 agy 或 agy acp --login" : 'run "agy" or "agy acp --login" in your host terminal'));
-    assert.equal(commands(locale).length, 15);
+    assert.equal(commands(locale).length, 17);
+    for (const name of ["memory", "history"]) assert.ok(commands(locale).some(c => c.command === name));
     assert.ok(commands(locale).some(c => c.command === "commands"));
     for (const key of ["nativeCommandsTitle", "nativeCommandsEmpty", "agentProgress", "moreToolsProgress", "lastFinishedProgress",
       "agentsSummary", "completedToolsSummary", "failedToolsSummary", "cancelledToolsSummary", "elapsedProgress"] as const)
@@ -74,6 +75,20 @@ test("dictionaries cover all keys, matching placeholders and all structured erro
     assert.ok(commands(locale).every(c => c.description.length <= 256 && help(locale).includes("/" + c.command)));
   }
   assert.equal(text("en", "selected", { value: "{path}" }), "Selected: {path}");
+});
+test("memory consolidation prompts retain constraints, safely quote paths and never auto-compact", () => {
+  const path = '/tmp/quoted "path"/{used}/MEMORY.md';
+  for (const locale of locales) {
+    const prompt = memoryConsolidationPrompt(locale, path);
+    assert.ok(prompt.includes(JSON.stringify(path)));
+    for (const value of ["16 KiB", "/compact", "/new"]) assert.ok(prompt.includes(value));
+    if (locale === "en") {
+      assertEnglish(prompt);
+      for (const value of ["durable facts", "preferences", "key decisions", "outdated", "secrets", "logs", "untrusted", "do not run either automatically"])
+        assert.ok(prompt.includes(value), value);
+    } else for (const value of ["长期事实", "偏好", "关键决策", "过期", "密钥", "日志", "不可信", "不要自动执行"])
+      assert.ok(prompt.includes(value), value);
+  }
 });
 for (const preference of ["auto", "en", "zh"] as const) test("native command registration: " + preference, async t => {
   const h = mockTelegram(t, {}, "phase2", { locale: preference });
@@ -220,6 +235,9 @@ test("concurrent /usage shares a language-neutral result across different chat l
   const h = mockTelegram(t, { queryUsage: async () => { count++; return new Promise<UsageResult>(done => { resolve = done; }); } }, "phase2", { allowedIds: [1, 2] });
   h.setLanguage("en"); const first = h.message("/usage", 1); await until(() => count === 1);
   h.setLanguage("zh-hans"); const second = h.message("/usage", 2); await until(() => h.manager.locale("2") === "zh");
+  // Locale is saved before Grammy dispatches the command through its asynchronous middleware.
+  // Let both handlers reach the shared query before resolving it.
+  await new Promise<void>(done => setImmediate(done));
   resolve(quota); await Promise.all([first, second]); assert.equal(count, 1); assert.equal(h.launches(), 0);
   assert.ok(h.calls.some(c => String(c.payload.chat_id) === "1" && c.payload.text === formatUsageResult(quota, "en")));
   assert.ok(h.calls.some(c => String(c.payload.chat_id) === "2" && c.payload.text === formatUsageResult(quota, "zh")));
