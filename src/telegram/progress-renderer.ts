@@ -1,7 +1,7 @@
 import { log, redact } from "../logger.js";
 import { extractOutboundFiles, type OutboundFileRequest } from "../bridge/outbound-files.js";
 import { turnText, type ActiveTurn, type TurnOutcome } from "../bridge/turn-tracker.js";
-import { sendFormatted, splitText, telegramError, telegramRetry } from "./formatter.js";
+import { sendFormatted, splitText, renderTables, telegramError, telegramRetry } from "./formatter.js";
 import { t, type Locale } from "../i18n.js";
 export interface ProgressPort {
   send(text: string, parseMode?: "HTML"): Promise<number>;
@@ -99,7 +99,7 @@ export class ProgressRenderer {
         outcome === "failed" && turn.failureKind === "rate_limited" ? "failedRateLimited" : outcome);
       const result = outbound ? (outbound.text.trim() ? outbound.text : outbound.requests.length
         ? t(locale, "outboundCompleted", { count: outbound.requests.length }) : status) : status + (text ? "\n\n" + text : "");
-      const chunks = splitText(result);
+      const chunks = splitText(renderTables(result));
       if (chunks.length === 1 && chunks[0]!.length <= 3800) await this.render(chunks[0]!, true);
       else {
         await this.render(t(locale, "progressSummary", { status, seconds: Math.max(0, Math.round((this.now() - turn.startedAt) / 1000)), chunks: chunks.length }), false);

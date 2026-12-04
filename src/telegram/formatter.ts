@@ -1,5 +1,7 @@
 import type { ContextUsage } from "../acp/types.js";
 import { t, type Locale } from "../i18n.js";
+import { openingFence, closingFence, markdownToHtml, type Fence } from "./markdown.js";
+export { renderTables } from "./markdown.js";
 export function formatContextUsage(usage: ContextUsage | undefined, locale: Locale = "en"): string {
   if (!usage) return t(locale, "contextUnknown");
   const tokens = (n: number) => n >= 1000 ? (n / 1000).toFixed(1) + "k" : String(n);
@@ -7,30 +9,39 @@ export function formatContextUsage(usage: ContextUsage | undefined, locale: Loca
   return t(locale, "context", { used: tokens(usage.used), size: tokens(usage.size), percent });
 }
 export const TELEGRAM_LIMIT = 4096;
-interface FenceEvent { index: number; open?: string }
+interface FenceEvent { index: number; open?: Fence }
 export function splitText(text: string, limit = TELEGRAM_LIMIT): string[] {
-  if (limit < 32) throw new Error("segment_limit_too_small");
+  if (!Number.isInteger(limit) || limit < 32) throw new Error("segment_limit_too_small");
   if (!text) return [];
   // A pathological multi-kilobyte info string cannot fit in a reopened fence.
   // Keep it as code content instead of discarding or splitting the fence header.
-  let normalizingOpen = false;
-  text = text.replace(/^```([^\n]*)\n?/gm, (line: string, raw: string) => {
-    if (normalizingOpen) { if (!raw.trim()) normalizingOpen = false; return line; }
-    normalizingOpen = true;
-    return raw.trim().length > Math.min(80, limit - 16) ? "```\n" + line.slice(3) : line;
-  });
+  let normalizingOpen: Fence | undefined;
+  text = text.split("\n").map(line => {
+    if (normalizingOpen) { if (closingFence(line, normalizingOpen)) normalizingOpen = undefined; return line; }
+    normalizingOpen = openingFence(line);
+    if (!normalizingOpen) return line;
+    const raw = line.slice(line.indexOf(normalizingOpen.marker) + normalizingOpen.marker.length);
+    return raw.length > Math.max(0, Math.min(80, Math.floor(limit / 3) - 4, limit - 2 * normalizingOpen.marker.length - 10))
+      ? normalizingOpen.marker + "\n" + raw : line;
+  }).join("\n");
   const events: FenceEvent[] = [];
   const fenceLines: Array<{ start: number; end: number }> = [];
-  let language: string | undefined;
-  for (const match of text.matchAll(/^```([^\n]*)\n?/gm)) {
-    const raw = match[1]!.trim();
-    if (language !== undefined && raw) continue; // Not a closing fence inside code.
-    language = language === undefined ? raw : undefined;
-    const end = match.index + match[0].length;
-    events.push({ index: end, open: language }); fenceLines.push({ start: match.index, end });
+  let activeFence: Fence | undefined, position = 0, reserve = 4;
+  for (const line of text.split("\n")) {
+    const end = Math.min(text.length, position + line.length + 1);
+    const next = activeFence ? (closingFence(line, activeFence) ? undefined : activeFence) : openingFence(line);
+    if (next !== activeFence) {
+      activeFence = next;
+      // An enormous delimiter itself cannot be reopened within the budget. In that
+      // pathological case keep source chunks bounded rather than looping forever.
+      const reopen = activeFence && 3 * activeFence.marker.length + activeFence.info.length + 4 <= limit ? activeFence : undefined;
+      events.push({ index: end, open: reopen }); fenceLines.push({ start: position, end });
+      reserve = Math.max(reserve, (reopen?.marker.length ?? 0) + 1);
+    }
+    position = end;
   }
-  const fenceAt = (index: number): string | undefined => {
-    let open: string | undefined;
+  const fenceAt = (index: number): Fence | undefined => {
+    let open: Fence | undefined;
     for (const event of events) { if (event.index > index) break; open = event.open; }
     return open;
   };
@@ -38,8 +49,8 @@ export function splitText(text: string, limit = TELEGRAM_LIMIT): string[] {
   let offset = 0;
   while (offset < text.length) {
     const active = fenceAt(offset);
-    const prefix = offset > 0 && active !== undefined ? "```" + active + "\n" : "";
-    const budget = limit - prefix.length - 4;
+    const prefix = offset > 0 && active ? active.marker + active.info + "\n" : "";
+    const budget = limit - prefix.length - reserve;
     let end = Math.min(text.length, offset + budget);
     if (end < text.length) {
       const paragraph = text.lastIndexOf("\n\n", end - 2);
@@ -55,23 +66,14 @@ export function splitText(text: string, limit = TELEGRAM_LIMIT): string[] {
       if (end > offset && /[\uD800-\uDBFF]/.test(text[end - 1]!)) end--;
     }
     if (end <= offset) end = Math.min(text.length, offset + budget);
-    const suffix = fenceAt(end) !== undefined ? "\n```" : "";
+    const closing = fenceAt(end);
+    const suffix = closing ? "\n" + closing.marker : "";
     chunks.push(prefix + text.slice(offset, end) + suffix);
     offset = end;
   }
   return chunks;
 }
-const escapeHtml = (s: string): string => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-export function toSafeHtml(text: string): string {
-  const pieces = text.split(/(^```[^\n]*\n?[\s\S]*?^```\s*$)/gm);
-  return pieces.map(piece => {
-    if (piece.startsWith("```")) {
-      const body = piece.replace(/^```[^\n]*\n?/, "").replace(/\n?```\s*$/, "");
-      return "<pre><code>" + escapeHtml(body) + "</code></pre>";
-    }
-    return escapeHtml(piece).replace(/`([^`\n]+)`/g, "<code>$1</code>");
-  }).join("");
-}
+export function toSafeHtml(text: string): string { return markdownToHtml(text); }
 export interface TelegramErrorShape { error_code?: number; description?: string; parameters?: { retry_after?: number } }
 export function telegramError(error: unknown): TelegramErrorShape {
   if (!error || typeof error !== "object") return {};
@@ -91,7 +93,9 @@ export async function telegramRetry<T>(operation: () => Promise<T>, sleep = (ms:
 }
 export async function sendFormatted<T>(text: string, send: (body: string, parseMode?: "HTML") => Promise<T>,
   sleep?: (ms: number) => Promise<void>): Promise<T> {
-  try { return await telegramRetry(() => send(toSafeHtml(text), "HTML"), sleep); }
+  // Rule-only output must not become an empty Telegram message.
+  const html = toSafeHtml(text);
+  try { return await telegramRetry(() => send(html.trim() ? html : "—", "HTML"), sleep); }
   catch (error) {
     const e = telegramError(error);
     if (e.error_code === 400 && /parse entities|entity|unsupported start tag/i.test(e.description ?? ""))

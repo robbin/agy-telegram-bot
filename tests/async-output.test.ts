@@ -4,7 +4,7 @@ import { writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { AsyncOutputBuffer, type AsyncOutputOptions } from "../src/bridge/async-output.js";
 import type { SessionUpdate } from "../src/acp/types.js";
-import { splitText, toSafeHtml } from "../src/telegram/formatter.js";
+import { splitText, toSafeHtml, renderTables } from "../src/telegram/formatter.js";
 import { t as text } from "../src/i18n.js";
 import { setup, sleep, until } from "./helpers.js";
 import { emitUpdate, mockTelegram } from "./telegram-helpers.js";
@@ -152,6 +152,37 @@ test("post-turn output settles into Telegram with 4096 splitting and safe HTML, 
   assert.ok(splitText(value).every(c => c.length <= 4096));
   assert.equal(h.sent.filter(f => f.method === "session/prompt").length, 1);
   assert.equal(h.manager.snapshot("1").turn, undefined);
+});
+test("async output prepares all adaptive table layouts before splitting and preserves Markdown", async t => {
+  const h = mockTelegram(t, {}, "normal", { asyncOutput: fast }); await idle(h);
+  const values = [
+    "# Result\n\nKey|Value\n---|---\nModel|agy",
+    "Name|CPU|RAM\n---|---|---\n本机|8|16G",
+    "Name|Description|URL\n---|---|---\nAlpha|" + "long explanation ".repeat(4) + "|[docs](https://example.com)",
+    "Name|Description|URL\n---|---|---\n" + Array.from({ length: 150 }, (_, i) => "Item" + i + "|" + "中文🙂".repeat(20) + "|[docs](https://example.com)").join("\n"),
+  ];
+  for (const value of values) {
+    h.calls.length = 0;
+    const chunks = splitText(renderTables(value));
+    await emitUpdate(h, message(value));
+    await until(() => sends(h).length === chunks.length);
+    assert.deepEqual(sends(h).map(c => c.payload.text), chunks.map(toSafeHtml));
+    assert.ok(sends(h).every(c => c.payload.parse_mode === "HTML"));
+    assert.ok(chunks.every(c => c.length <= 4096 && c.isWellFormed()));
+  }
+  assert.equal(sends(h).map(c => c.payload.text).join("").match(/<b>Item\d+<\/b>/g)?.length, 150);
+});
+test("async parse failure falls back to the prepared table, not the original pipes", async t => {
+  const h = mockTelegram(t, {}, "normal", { asyncOutput: fast }); await idle(h);
+  h.ui.bot.api.config.use(async (prev, method, payload, signal) => {
+    if (method === "sendMessage" && (payload as { parse_mode?: string }).parse_mode === "HTML")
+      return { ok: false, error_code: 400, description: "can't parse entities" };
+    return prev(method, payload, signal);
+  });
+  await emitUpdate(h, message("Key|Value\n---|---\nA|**B**"));
+  await until(() => sends(h).length === 1);
+  assert.equal(sends(h)[0]!.payload.text, "• A：**B**");
+  assert.equal(sends(h)[0]!.payload.parse_mode, undefined);
 });
 test("multi-step wakeup waits for tools, throttles typing and sends one complete segmented result", async t => {
   const h = mockTelegram(t, {}, "normal", { asyncOutput: { ...fast, typingIntervalMs: 1000 }, stallRecoveryEnabled: true, stallTimeoutMs: 20 });

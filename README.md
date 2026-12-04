@@ -21,7 +21,7 @@ Telegram (Phone / Desktop)  <-- long polling -->  agy-telegram-bot (Local)  <-- 
 ## Features
 
 - Use your existing subscription from Telegram: reuses your local `agy` sign-in and Antigravity / Gemini plan quota with no extra API keys.
-- Native chat experience: throttled live progress updates, automatic 4096-character splitting with fenced code-block repair, in-flight steering (send another message while a task is running), and `/cancel`.
+- Native chat experience: throttled live progress updates, Telegram-friendly Markdown rendering (headings, emphasis, blockquotes, safe links, fenced code blocks, and adaptive Markdown table fallbacks to compact bullets, aligned monospace blocks, or row cards), automatic 4096-character splitting with fenced code-block repair, in-flight steering (send another message while a task is running), and `/cancel`.
 - Background results pushed automatically: out-of-turn output from background commands, schedules and sub-agents is collected with tool-aware settling and throttled typing; no extra user message is needed. Resume history and known old-turn message/tool echoes are ignored; metadata or thought/tool-only activity never sends empty messages.
 - Full session & model control: `/new`, `/sessions`, `/resume`, live `/model`, `/effort`, and `/mode` inline buttons with persisted preferences across sessions, `/status` with context window usage, `/compact`, native slash-command passthrough, and `/usage` quota lookup.
 - Interactive approvals & forms: inline buttons for tool permission requests (`Allow` / `Deny`) and agent elicitation forms (single-select, multi-select, and free text).

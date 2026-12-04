@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { splitText, toSafeHtml, sendFormatted, telegramRetry } from "../src/telegram/formatter.js";
+import { splitText, toSafeHtml, sendFormatted, telegramRetry, renderTables } from "../src/telegram/formatter.js";
+import { displayWidth } from "../src/telegram/markdown.js";
 import { ProgressRenderer } from "../src/telegram/progress-renderer.js";
 import { TurnTracker } from "../src/bridge/turn-tracker.js";
 import { createTelegramBot, isAuthorized, COMMANDS } from "../src/telegram/bot.js";
@@ -40,7 +41,7 @@ test("oversized code language headers are preserved as body, without oversized o
 });
 test("safe HTML escaping; 429 backoff then parse failure immediately falls back to plaintext", async () => {
   assert.equal(toSafeHtml("<script>& `x<y`"), "&lt;script&gt;&amp; <code>x&lt;y</code>");
-  assert.equal(toSafeHtml("```js\n<x>\n```"), "<pre><code>&lt;x&gt;</code></pre>");
+  assert.equal(toSafeHtml("```js\n<x>\n```"), '<pre><code class="language-js">&lt;x&gt;</code></pre>');
   const calls: Array<[string, string | undefined]> = [], waits: number[] = [];
   await sendFormatted("<text>", async (text, mode) => {
     calls.push([text, mode]);
@@ -53,6 +54,167 @@ test("safe HTML escaping; 429 backoff then parse failure immediately falls back 
   let attempts = 0;
   await assert.rejects(telegramRetry(async () => { attempts++; throw { error_code: 403 }; }));
   assert.equal(attempts, 1);
+});
+test("Markdown headings, emphasis, quotes and rules use only Telegram HTML tags", () => {
+  for (let level = 1; level <= 6; level++) assert.equal(toSafeHtml("#".repeat(level) + " Title & <x>"), "<b>Title &amp; &lt;x&gt;</b>");
+  assert.equal(toSafeHtml("**bold** __also bold__ *italic* ~~old~~"), "<b>bold</b> <b>also bold</b> <i>italic</i> <s>old</s>");
+  assert.equal(toSafeHtml("**bold and *italic***"), "<b>bold and <i>italic</i></b>");
+  assert.equal(toSafeHtml("**bold\ncontinued**"), "<b>bold\ncontinued</b>");
+  assert.equal(toSafeHtml("> **quote**\n> next & <x>\n\nafter"), "<blockquote><b>quote</b>\nnext &amp; &lt;x&gt;</blockquote>\n\nafter");
+  assert.equal(toSafeHtml("before\n---\n***\n___\nafter"), "before\n\n\n\nafter");
+  for (const value of ["foo_bar_baz", "foo__bar__baz", "_identifier_", "/tmp/*/file", "src/*.ts", "a*b*c", "2 * 3 * 4", "*2*", "a---b", "####### nope"])
+    assert.equal(toSafeHtml(value), value);
+  assert.equal(toSafeHtml(String.raw`\*literal\* \_x\_ \[link\]`), "*literal* _x_ [link]");
+});
+test("code is opaque, supports backtick runs and safe language names, and preserves surrounding newlines", () => {
+  const body = "# **bold** ~~old~~ [x](https://example.com) <b>&";
+  const escaped = body.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  assert.equal(toSafeHtml("`" + body + "`"), "<code>" + escaped + "</code>");
+  assert.equal(toSafeHtml("``a`b|c``"), "<code>a`b|c</code>");
+  assert.equal(toSafeHtml("`**literal\ntext**`"), "<code>**literal text**</code>");
+  assert.equal(toSafeHtml("before\n\n```c++\n" + body + "\n```\n\nafter"), 'before\n\n<pre><code class="language-c++">' + escaped + "</code></pre>\n\nafter");
+  for (const info of ["", 'js" onclick="bad', "html <script>", "a b"])
+    assert.equal(toSafeHtml("```" + info + "\n**raw**\n```"), "<pre><code>**raw**</code></pre>");
+  assert.equal(toSafeHtml("  ````js\n```\n**raw**\n  ````"), '<pre><code class="language-js">```\n**raw**</code></pre>');
+  assert.equal(toSafeHtml("~~~\n**raw**\n~~~"), "<pre><code>**raw**</code></pre>");
+  assert.equal(toSafeHtml("> ```\n> **raw**\n> ```"), "<blockquote><pre><code>**raw**</code></pre></blockquote>");
+});
+test("links balance parentheses, escape attributes and labels, and reject unsafe protocols", () => {
+  assert.equal(toSafeHtml('[**A** & <x>](https://example.com/a_(b)?q=1&x="yes")'),
+    '<a href="https://example.com/a_(b)?q=1&amp;x=&quot;yes&quot;"><b>A</b> &amp; &lt;x&gt;</a>');
+  assert.equal(toSafeHtml(String.raw`[a\]b](https://example.com/a\(b\))`), '<a href="https://example.com/a(b)">a]b</a>');
+  assert.equal(toSafeHtml("[ok](HTTP://example.com)"), '<a href="HTTP://example.com">ok</a>');
+  for (const url of ["javascript:alert(1)", "data:text/html,evil", "tg://user?id=1", "//example.com", "https://", "https://x/\u0000evil", "https://x/\nnext"])
+    assert.ok(!toSafeHtml("[bad](" + url + ")").includes("<a "));
+  assert.equal(toSafeHtml('[x](https://x/"onmouseover="bad)'), '<a href="https://x/&quot;onmouseover=&quot;bad">x</a>');
+  assert.equal(toSafeHtml('<img src=x onerror="bad"> &lt;b&gt;'), '&lt;img src=x onerror="bad"&gt; &amp;lt;b&amp;gt;');
+  assert.equal(toSafeHtml("[unclosed](https://x/(a)"), "[unclosed](https://x/(a)");
+});
+const pairs = "| 项目 | 值 |\n| :--- | ---: |\n| 模型 | agy |\n| 状态 | 就绪 |";
+const grid = "| 名称 | CPU | RAM |\n| :--- | ---: | ---: |\n| 本机 | 8 | 16G |\n| Mac | 12 | 32G |";
+const cards = "| 方案 | 说明 | 链接 |\n| --- | --- | --- |\n| Alpha | 较长的说明，需要使用卡片保留全部内容。 | [文档](https://example.com) |\n| Beta |  | `a|b` |";
+test("short two-column pairs become compact bullets without repeated headings", () => {
+  assert.equal(renderTables(pairs), "• 模型：agy\n• 状态：就绪");
+  assert.equal(renderTables("key | value\n--- | ---\nempty | \n | present"), "• empty\n• present");
+  assert.equal(renderTables("| key | value |\n| --- | --- |\n| both | **yes** |"), "• both：**yes**");
+});
+test("narrow data tables use visual-width padding and alignment for ASCII, CJK and fullwidth", () => {
+  assert.equal(displayWidth("ABC中文Ａ🙂"), 11);
+  assert.equal(displayWidth("e\u0301"), 1);
+  assert.equal(renderTables(grid), "```\n名称  CPU  RAM\n本机    8  16G\nMac    12  32G\n```");
+  const input = "| Ａ | B | C |\n| --- | :---: | --- |\n| X | 中文 | 1 |";
+  const result = renderTables(input);
+  assert.ok(result.startsWith("```\n"));
+  assert.ok(result.split("\n").every(line => displayWidth(line) <= 34));
+  assert.equal(result.split("\n")[1], "Ａ   B    C");
+  const boundary = (count: number) => "| A | B | C |\n| --- | --- | --- |\n| " + ["中".repeat(count), "Ａ".repeat(count), "x".repeat(10)].join(" | ") + " |";
+  assert.ok(renderTables(boundary(5)).startsWith("```")); // 10 + 10 + 10 + 4 = 34
+  assert.ok(renderTables(boundary(6)).startsWith("**"));
+});
+test("wide or rich tables become row cards; blank values are omitted and links remain rich", () => {
+  assert.equal(renderTables(cards), "**Alpha**\n说明：较长的说明，需要使用卡片保留全部内容。\n链接：[文档](https://example.com)\n\n**Beta**\n链接：`a|b`");
+  const html = toSafeHtml(renderTables(cards));
+  assert.match(html, /<b>Alpha<\/b>/); assert.match(html, /<a href="https:\/\/example.com">文档<\/a>/);
+  assert.match(html, /<code>a\|b<\/code>/); assert.ok(!html.includes("<pre>"));
+  assert.ok(renderTables("A|B|C|D|E\n-|-|-|-|-\na|b|c|d|e").startsWith("**a**"));
+  assert.ok(renderTables("A|B\n-|-\na|" + "long description ".repeat(10)).startsWith("**a**"));
+  assert.match(toSafeHtml(renderTables("A|B\n-|-\n*italic*|" + "long description ".repeat(10))), /^<b><i>italic<\/i><\/b>\nB：/);
+});
+test("table tokenizer ignores escaped pipes and pipes in matching inline code runs", () => {
+  const input = String.raw`| Key | Value |
+| --- | --- |
+| a\|b | \`c|d\` |
+| x | \`\`a\`b|c\`\` |`.replace(/\\`/g, "`");
+  assert.equal(toSafeHtml(renderTables(input)), "• a|b：<code>c|d</code>\n• x：<code>a`b|c</code>");
+  assert.equal(toSafeHtml(renderTables("A|B\n-|-\nx|`a\\|b`")), "• x：<code>a|b</code>");
+  assert.equal(renderTables(String.raw`A|B
+-|-
+a\\|b`), String.raw`• a\\：b`);
+});
+test("only complete GFM tables outside fences are transformed", () => {
+  for (const text of ["ordinary a | b\nnext | line", "A | B\n-- nope | ---\na | b", "A | B\n--- | ---", "A | B\n--- | --- | ---\na | b"])
+    assert.equal(renderTables(text), text);
+  for (const [start, end] of [["```md", "```"], ["  ````md", "  ````"], ["~~~md", "~~~"], ["```md", ""]]) {
+    const text = start + "\n" + pairs + "\n" + end;
+    assert.equal(renderTables(text), text);
+    assert.ok(!toSafeHtml(text).includes("<b>"));
+  }
+  assert.equal(renderTables("```\n" + pairs + "\n```\n\n" + pairs), "```\n" + pairs + "\n```\n\n• 模型：agy\n• 状态：就绪");
+});
+test("long adaptive tables split only after conversion, preserving rows, fences and emoji", () => {
+  for (const row of ["| key | value |", "| key | 中 | 🙂 |", "| key | " + "说明🙂".repeat(1800) + " | [link](https://example.com) |"] ) {
+    const header = row.split("|").length === 4 ? "A|B\n-|-\n" : "A|B|C\n-|-|-\n";
+    const count = row.length > 4096 ? 3 : 600;
+    const prepared = renderTables(header + (row + "\n").repeat(count));
+    const chunks = splitText(prepared);
+    assert.ok(chunks.length > 1); assert.ok(chunks.every(c => c.length <= 4096 && c.isWellFormed()));
+    assert.equal(chunks.join("").match(/key/g)?.length, count);
+    assert.ok(chunks.every(c => (toSafeHtml(c).match(/<pre>/g)?.length ?? 0) === (toSafeHtml(c).match(/<\/pre>/g)?.length ?? 0)));
+    // Telegram's 4096 limit applies after parsing entities, not to HTML wire bytes.
+    assert.ok(chunks.every(c => toSafeHtml(c).replace(/<[^>]+>/g, "").replace(/&(amp|lt|gt|quot|#39);/g, "x").length <= 4096));
+  }
+});
+test("long extended fences reopen with the same marker and safe language", () => {
+  for (const marker of ["````", "~~~"]) {
+    const chunks = splitText(marker + "ts\n" + "中文🙂\n".repeat(2000) + marker);
+    assert.ok(chunks.every(c => c.length <= 4096 && c.isWellFormed()));
+    assert.ok(chunks.slice(1).every(c => c.startsWith(marker + "ts\n")));
+    assert.equal(chunks.map(toSafeHtml).join("").match(/中文🙂/g)?.length, 2000);
+  }
+});
+test("progress keeps streaming tables plain and formats final tables in place", async () => {
+  const tracker = new TurnTracker(() => {}, () => {}), turn = tracker.register("s", 1);
+  turn.currentSegmentText = pairs;
+  const calls: Array<[string, string | undefined]> = [];
+  const renderer = new ProgressRenderer({ send: async (text, mode) => { calls.push([text, mode]); return 1; },
+    edit: async (_, text, mode) => { calls.push([text, mode]); } }, turn, 60000);
+  renderer.flush(); await until(() => calls.length === 2);
+  assert.ok(calls[1]![0].includes(pairs)); assert.equal(calls[1]![1], undefined);
+  await renderer.finish(turn, "completed");
+  assert.deepEqual(calls.at(-1), ["• 模型：agy\n• 状态：就绪", "HTML"]);
+});
+for (const count of [25, 27, 60]) test("progress edit threshold uses expanded cards, not raw table length: " + count, async () => {
+  const tracker = new TurnTracker(() => {}, () => {}), turn = tracker.register("s", 1);
+  turn.currentSegmentText = "A|" + "Header".repeat(20) + "|C\n-|-|-\n" + "item|value|extra\n".repeat(count);
+  assert.ok(turn.currentSegmentText.length < 3800);
+  const prepared = renderTables(turn.currentSegmentText), chunks = splitText(prepared);
+  const sends: string[] = [], edits: string[] = [];
+  const renderer = new ProgressRenderer({ send: async text => { sends.push(text); return 1; }, edit: async (_, text) => { edits.push(text); } }, turn, 60000);
+  await renderer.finish(turn, "completed");
+  if (prepared.length <= 3800) { assert.equal(sends.length, 1); assert.equal(edits.at(-1), toSafeHtml(prepared)); }
+  else { assert.deepEqual(sends.slice(1), chunks.map(toSafeHtml)); assert.ok(!edits.at(-1)!.includes("Header")); }
+});
+test("table shrinkage allows an in-place final edit even when the original exceeded 4096", async () => {
+  const tracker = new TurnTracker(() => {}, () => {}), turn = tracker.register("s", 1);
+  turn.currentSegmentText = "| " + "header".repeat(1000) + " | Value |\n| --- | --- |\n| Key | OK |";
+  const sends: string[] = [], edits: string[] = [];
+  const renderer = new ProgressRenderer({ send: async text => { sends.push(text); return 1; }, edit: async (_, text) => { edits.push(text); } }, turn, 60000);
+  await renderer.finish(turn, "completed");
+  assert.equal(sends.length, 1); assert.deepEqual(edits, ["• Key：OK"]);
+});
+for (const value of [grid, cards]) test("progress final renders grid/card layout: " + value.split("\n")[0], async () => {
+  const tracker = new TurnTracker(() => {}, () => {}), turn = tracker.register("s", 1);
+  turn.currentSegmentText = value;
+  const edits: string[] = [];
+  const renderer = new ProgressRenderer({ send: async () => 1, edit: async (_, text) => { edits.push(text); } }, turn, 60000);
+  await renderer.finish(turn, "completed");
+  assert.deepEqual(edits, [toSafeHtml(renderTables(value))]);
+});
+test("rule-only formatted output is weakened without sending an empty message", async () => {
+  const sends: string[] = [];
+  await sendFormatted("---\n***", async text => { sends.push(text); });
+  assert.deepEqual(sends, ["—"]);
+});
+test("small split budgets and pathological delimiters always terminate with bounded chunks", () => {
+  for (const marker of ["````", "`".repeat(300)]) {
+    const input = marker + "\n" + "🙂".repeat(500) + "\n" + marker;
+    const chunks = splitText(input, 32);
+    assert.ok(chunks.length > 1); assert.ok(chunks.every(c => c.length <= 32 && c.isWellFormed()));
+    assert.equal(chunks.join("").match(/🙂/g)?.length, 500);
+  }
+  const mixed = "```" + "language".repeat(10) + "\n" + "x".repeat(500) + "\n```\n" + "~".repeat(32) + "\n" + "y".repeat(500) + "\n" + "~".repeat(32);
+  assert.ok(splitText(mixed, 100).every(c => c.length <= 100));
+  assert.throws(() => splitText("x", NaN));
 });
 test("progress defaults to 1.5s throttle, deduplicates, and delivers final in place", async t => {
   const tracker = new TurnTracker(() => {}, () => {}), turn = tracker.register("s", 1);

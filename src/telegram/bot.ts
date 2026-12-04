@@ -7,7 +7,7 @@ import { log, redact } from "../logger.js";
 import { ProgressRenderer } from "./progress-renderer.js";
 import { OutboundFileError, extractOutboundFiles, parseOutboundRequest, safeOutboundFilename, type OutboundFileRequest, type OutboundFileErrorCode } from "../bridge/outbound-files.js";
 import { sendOutboundFile } from "./outbound.js";
-import { telegramRetry, sendFormatted, splitText, formatContextUsage } from "./formatter.js";
+import { telegramRetry, sendFormatted, splitText, renderTables, formatContextUsage } from "./formatter.js";
 import { queryUsage, formatUsageResult, type UsageResult } from "../acp/usage.js";
 import { AttachmentError, downloadAttachment, imagePrompt, IMAGE_MIME_TYPES, MAX_INLINE_IMAGE_BYTES, type AttachmentSource } from "./attachments.js";
 import { InboundBatcher, type InboundEntry } from "./inbound-batcher.js";
@@ -122,7 +122,7 @@ export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> &
       const { text: cleanText, requests, truncated } = extractOutboundFiles(e.text);
       deliver(ordered(e.chatKey, async () => {
         if (cleanText.trim()) {
-          for (const chunk of splitText(cleanText))
+          for (const chunk of splitText(renderTables(cleanText)))
             await sendFormatted(chunk, (body, mode) => bot.api.sendMessage(e.chatKey, body, { parse_mode: mode }));
         } else if (requests.length) await send(e.chatKey, tr(e.chatKey, "outboundCompleted", { count: requests.length }));
         if (requests.length || truncated) await sendFiles(e.chatKey, requests, truncated, baseCwd);
