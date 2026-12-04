@@ -88,12 +88,15 @@ For local development without building first, use `pnpm dev`.
 | `/compact` | `[instructions]` | Pass `/compact` to the active session to compact context |
 | `/usage` | | Query Antigravity plan quota windows via `agy -p /usage --output-format json` |
 | `/send` | `<path> [\| caption]` | Fetch a local file or media (up to 50MB); read-only, including during a running turn |
+| `/commands` | | List the current session’s native commands with sanitized descriptions; read-only, lazily loads the session if needed |
 | `/help` | | Show command help and usage tips |
 
 Additional notes:
 
 - Sending plain text while a task is running steers the active turn.
-- Other slash commands advertised by the active session via `available_commands_update` are passed through automatically.
+- Use `/commands` to discover commands advertised by the session via `available_commands_update`, such as `/swarm`, `/teamwork`, `/boost`, `/plan`, `/goal`, and `/grill-me` (availability depends on agy). This read-only query does not suspend guarded stall recovery.
+- Native command matching is case-insensitive: `/SWARM build` is forwarded as `/swarm build` when `swarm` is advertised. A suffix matching this bot’s `@bot_username` is removed; subsequent spaces and multiline arguments (for example `/teamwork\nreview the changes`) are preserved. Unknown commands are rejected, and bridge commands are never forwarded; `/compact` remains available independently.
+- Multi-agent and parallel-tool progress stays in one plain-text, edited placeholder: the latest three active tasks plus an overflow count, deduplicated collaboration/completion/failure/cancellation counts, and a sanitized last-finished title during silent gaps. After 15 seconds, elapsed time advances in 15-second buckets without extra heartbeat messages. Approval, question, cancellation and steering states retain their existing wording; background sub-agent results still arrive automatically after the main turn.
 - Photos and `PNG`/`JPEG`/`WebP`/`GIF` documents up to 10MB are sent as image blocks; other files up to 10MB are saved with `0600` permissions under `<activeSessionCwd>/.telegram-uploads/` and referenced in the prompt.
 
 ## Files from the Agent

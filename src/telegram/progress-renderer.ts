@@ -19,7 +19,7 @@ export class ProgressRenderer {
   private typingInFlight = false;
   private ended = false;
   constructor(private port: ProgressPort, private turn: ActiveTurn, intervalMs = 1500,
-    private language: Locale | (() => Locale) = "en", typingIntervalMs = 4000) {
+    private language: Locale | (() => Locale) = "en", typingIntervalMs = 4000, private now: () => number = Date.now) {
     this.work = this.render(t(this.locale(), "processing"), false)
       .then(() => { this.sendTyping(); })
       .catch(() => { log("telegram_error"); });
@@ -42,12 +42,26 @@ export class ProgressRenderer {
     this.flushing = true;
     this.work = this.work.then(async () => {
       const turn = this.turn, locale = this.locale();
-      const tools = [...turn.activeTools.values()].slice(-3).map(tool => t(locale, "toolProgress", {
+      const tools = [...turn.activeTools.values()].slice(-3).map(tool => t(locale, tool.category === "agent" ? "agentProgress" : "toolProgress", {
         title: redact(tool.title, locale).slice(0, 100) || t(locale, "tool"),
         status: t(locale, tool.status === "pending" ? "toolPending" : "toolRunning"),
       }));
-      const status = turn.canceling ? t(locale, "cancellingProgress") : turn.pendingQuestions.size ? t(locale, "waitingQuestion") :
+      if (turn.activeTools.size > 3) tools.push(t(locale, "moreToolsProgress", { count: turn.activeTools.size - 3 }));
+      let status = turn.canceling ? t(locale, "cancellingProgress") : turn.pendingQuestions.size ? t(locale, "waitingQuestion") :
         turn.pendingApprovals.size ? t(locale, "waitingApproval") : tools.length ? tools.join("\n") : t(locale, turn.thoughtChars ? "thinking" : "processing");
+      const elapsed = Math.max(0, Math.floor((this.now() - turn.startedAt) / 15_000) * 15);
+      if (!turn.canceling && !turn.pendingApprovals.size && !turn.pendingQuestions.size &&
+        (turn.launchedAgents > 0 || turn.completedTools + turn.failedTools + turn.cancelledTools > 0 || turn.activeTools.size > 1 || elapsed >= 15)) {
+        if (!turn.activeTools.size && !turn.currentSegmentText.trim() && turn.lastFinishedTool)
+          status += "\n" + t(locale, "lastFinishedProgress", { title: redact(turn.lastFinishedTool, locale).slice(0, 60) });
+        const summary: string[] = [];
+        if (turn.launchedAgents) summary.push(t(locale, "agentsSummary", { count: turn.launchedAgents }));
+        if (turn.completedTools) summary.push(t(locale, "completedToolsSummary", { done: turn.completedTools }));
+        if (turn.failedTools) summary.push(t(locale, "failedToolsSummary", { failed: turn.failedTools }));
+        if (turn.cancelledTools) summary.push(t(locale, "cancelledToolsSummary", { count: turn.cancelledTools }));
+        if (elapsed >= 15) summary.push(t(locale, "elapsedProgress", { seconds: elapsed }));
+        if (summary.length) status += "\n" + summary.join(" · ");
+      }
       const steer = turn.steerCount ? t(locale, "steerProgress", { count: turn.steerCount }) : "";
       // Partial Markdown is deliberately rendered as plain text.
       await this.render(status + steer + "\n\n" + extractOutboundFiles(turnText(turn)).text.slice(-3200), false);
@@ -88,7 +102,7 @@ export class ProgressRenderer {
       const chunks = splitText(result);
       if (chunks.length === 1 && chunks[0]!.length <= 3800) await this.render(chunks[0]!, true);
       else {
-        await this.render(t(locale, "progressSummary", { status, seconds: Math.max(0, Math.round((Date.now() - turn.startedAt) / 1000)), chunks: chunks.length }), false);
+        await this.render(t(locale, "progressSummary", { status, seconds: Math.max(0, Math.round((this.now() - turn.startedAt) / 1000)), chunks: chunks.length }), false);
         for (const chunk of chunks) await sendFormatted(chunk, (body, mode) => this.port.send(body, mode));
       }
       if (outbound && (outbound.requests.length || outbound.truncated)) await this.port.sendFiles?.(outbound.requests, outbound.truncated);

@@ -45,7 +45,7 @@ export function mockTelegram(t: TestContext, services: BotServices = {}, mode = 
       from: { id: user, is_bot: false, first_name: "test", language_code: languageCode }, ...body },
   } as Update);
   const message = (text: string, user = 1, type = "private") => media({ text,
-    entities: text.startsWith("/") ? [{ type: "bot_command", offset: 0, length: text.split(" ")[0]!.length }] : [],
+    entities: text.startsWith("/") ? [{ type: "bot_command", offset: 0, length: text.split(/\s/)[0]!.length }] : [],
   }, user, type);
   const callback = (data: string, messageId: number, user = 1, callbackId?: string) => ui.bot.handleUpdate({
     update_id: updateId++, callback_query: { id: callbackId ?? String(updateId), chat_instance: "test",

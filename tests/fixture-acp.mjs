@@ -132,6 +132,15 @@ if (mode.startsWith("usage-")) {
       const sessionId = method === "session/new" ? "session-" + (++count) : params.sessionId;
       const state = fresh(params.cwd); sessions.set(sessionId, state);
       if (mode === "phase2") update(sessionId, { sessionUpdate: "available_commands_update", availableCommands: [{ name: "compact" }, { name: "native-test" }] });
+      if (mode === "native-commands" || mode === "native-collab") update(sessionId, {
+        sessionUpdate: "available_commands_update", availableCommands: [
+          { name: "swarm", description: "Coordinate\nworkers\t https://private.invalid/login?token=HIDDEN token=PRIVATE" },
+          { name: "teamwork", description: "Work together" }, { name: "boost", description: "Boost a task" },
+          { name: "plan", description: "Plan work" }, { name: "goal", description: "Set a goal" },
+          { name: "grill-me", description: "Ask questions" }, { name: "Mixed-Case", description: "Canonical spelling" },
+        ],
+      });
+      if (mode === "native-empty") update(sessionId, { sessionUpdate: "available_commands_update", availableCommands: [] });
       if (mode === "async-history") {
         update(sessionId, { sessionUpdate: "agent_message_chunk", messageId: "history", content: { type: "text", text: "HISTORY_MUST_NOT_SEND" } });
         update(sessionId, { sessionUpdate: "tool_call", toolCallId: "history-tool", status: "in_progress" });
@@ -176,6 +185,12 @@ if (mode.startsWith("usage-")) {
       const turn = turns.get(params.sessionId);
       if (turn) { for (const promptId of turn.ids) response(promptId, { stopReason: "end_turn" }); turns.delete(params.sessionId); }
       response(id, {});
+      if (mode === "native-collab") setTimeout(() => {
+        update(params.sessionId, { sessionUpdate: "tool_call", toolCallId: "background-agent", name: "invoke_subagent", status: "in_progress" });
+        update(params.sessionId, { sessionUpdate: "agent_message_chunk", messageId: "background-result", content: { type: "text", text: "Background subagent result" } });
+        update(params.sessionId, { sessionUpdate: "tool_call_update", toolCallId: "background-agent", status: "completed" });
+        update(params.sessionId, { sessionUpdate: "usage_update" });
+      }, 20);
     }
     else if (method === "test/error") send({ id, error: { code: -32603, message: params.message ?? "", data: params.data } });
     else if (method === "test/trace") response(id, trace);
@@ -233,6 +248,12 @@ if (mode.startsWith("usage-")) {
         }
         update(params.sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "recovered safely" } });
         turns.delete(params.sessionId); response(id, { stopReason: "end_turn" }); return;
+      }
+      if (mode === "native-collab" && text.startsWith("/swarm")) {
+        for (const [index, name] of ["invoke_subagent", "swarm", "run_workflow", "read_file", "shell"].entries())
+          update(params.sessionId, { sessionUpdate: "tool_call", toolCallId: "parallel-" + index,
+            name, title: "Task " + index, status: "in_progress" });
+        return;
       }
       if (text === "tool-hold") {
         update(params.sessionId, { sessionUpdate: "tool_call", toolCallId: "busy-tool", status: "in_progress" }); return;

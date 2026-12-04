@@ -210,6 +210,14 @@ export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> &
     const job = usageJob ??= (services.queryUsage ?? queryUsage)(config.agyBinary ?? "agy", { signal: usageAbort.signal });
     try { await reply(ctx, formatUsageResult(await job, manager.locale(key(ctx)))); } finally { if (usageJob === job) usageJob = undefined; }
   }));
+  bot.command("commands", safe(async ctx => {
+    const list = await manager.listNativeCommands(key(ctx)), locale = manager.locale(key(ctx));
+    await reply(ctx, list.length ? ct(ctx, "nativeCommandsTitle") + "\n" + list.map(command => {
+      const name = redact(command.name, locale).slice(0, 100);
+      const description = command.description ? redact(command.description, locale).slice(0, 120) : "";
+      return "/" + name + (description ? " — " + description : "");
+    }).join("\n") : ct(ctx, "nativeCommandsEmpty"));
+  }));
   bot.command("new", safe(async ctx => {
     let arg = argument(ctx); const force = /^force(?:\s|$)/.test(arg);
     if (force) arg = arg.replace(/^force\s*/, "");

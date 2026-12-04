@@ -30,9 +30,14 @@ export type BridgeEvent =
   | { kind: "question-update"; chatKey: string; question: PendingQuestion }
   | { kind: "question-end"; chatKey: string; question: PendingQuestion }
   | { kind: "notice"; chatKey: string; code: NoticeCode; values?: Record<string, number> };
+export interface AvailableCommand { name: string; description?: string }
+const RESERVED_COMMANDS = new Set([
+  "help", "new", "cancel", "cwd", "status", "model", "effort", "mode", "sessions", "resume", "usage", "send", "commands",
+]);
 interface Runtime {
   state: ChatState; loaded: boolean; options: AcpConfigOption[]; version: number; tracker: TurnTracker;
-  contextUsage?: ContextUsage; lastTurnUsage?: unknown; availableCommands: Set<string>;
+  contextUsage?: ContextUsage; lastTurnUsage?: unknown; availableCommands: Map<string, AvailableCommand>;
+  commandsReady: boolean; commandsWaiters: Set<() => void>;
 }
 function recentUniqueSessions(sessions: SessionInfo[]): SessionInfo[] {
   const timestamp = (s: SessionInfo) => { const n = Date.parse(s.updatedAt ?? ""); return Number.isFinite(n) ? n : 0; };
@@ -133,7 +138,7 @@ export class SessionManager {
     let r = this.runtimes.get(chatKey);
     if (!r) {
       const state = this.store.get(chatKey) ?? { defaultCwd: this.config.defaultCwd, updatedAt: new Date().toISOString() };
-      r = { state, loaded: false, options: [], version: 0, availableCommands: new Set(), tracker: new TurnTracker((turn, start) => {
+      r = { state, loaded: false, options: [], version: 0, availableCommands: new Map(), commandsReady: false, commandsWaiters: new Set(), tracker: new TurnTracker((turn, start) => {
         if (start) this.watch.track(turn.sessionId);
         this.emit({ kind: start ? "turn-start" : "turn-update", chatKey, turn });
       }, (turn, outcome) => {
@@ -163,7 +168,18 @@ export class SessionManager {
   // Invalidate synchronously, before queued controls, downloads or other awaits.
   userInput(chatKey: string): void { this.recovery.invalidate(chatKey, this.runtimes.get(chatKey)?.state.activeSessionId); }
   private clearMetadata(r: Runtime): void {
-    r.contextUsage = undefined; r.lastTurnUsage = undefined; r.availableCommands = new Set();
+    r.contextUsage = undefined; r.lastTurnUsage = undefined; r.availableCommands = new Map();
+    r.commandsReady = false;
+    for (const done of [...r.commandsWaiters]) done();
+  }
+  private waitForCommands(r: Runtime, timeoutMs = 500): Promise<void> {
+    if (r.commandsReady || !r.loaded || this.stopping) return Promise.resolve();
+    return new Promise<void>(resolve => {
+      const done = () => { clearTimeout(timer); r.commandsWaiters.delete(done); resolve(); };
+      const timer = setTimeout(done, timeoutMs);
+      timer.unref();
+      r.commandsWaiters.add(done);
+    });
   }
   private metadata(r: Runtime, update: SessionUpdate): void {
     if (update.sessionUpdate === "usage_update") {
@@ -172,10 +188,19 @@ export class SessionManager {
         typeof size === "number" && Number.isFinite(size) && size > 0) r.contextUsage = { used, size };
     }
     if (update.sessionUpdate === "available_commands_update" && Array.isArray(update.availableCommands)) {
-      r.availableCommands = new Set(update.availableCommands.flatMap(command => {
-        const name = command && typeof command === "object" ? (command as { name?: unknown }).name : undefined;
-        return typeof name === "string" && /^[A-Za-z][A-Za-z0-9_-]*$/.test(name) ? [name] : [];
-      }));
+      const commands = new Map<string, AvailableCommand>();
+      for (const command of update.availableCommands) {
+        if (!command || typeof command !== "object") continue;
+        const { name, description } = command as { name?: unknown; description?: unknown };
+        if (typeof name !== "string" || !/^[A-Za-z][A-Za-z0-9_-]*$/.test(name) || commands.has(name.toLowerCase())) continue;
+        // Redact before truncation too: cutting a quoted credential could otherwise expose its prefix.
+        const clean = typeof description === "string"
+          ? redact(description.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, " ").trim()).slice(0, 120) : "";
+        commands.set(name.toLowerCase(), { name, ...(clean ? { description: clean } : {}) });
+      }
+      r.availableCommands = commands;
+      r.commandsReady = true;
+      for (const done of [...r.commandsWaiters]) done();
     }
   }
   private control<T>(chatKey: string, action: () => Promise<T>): Promise<T> {
@@ -207,7 +232,8 @@ export class SessionManager {
     const r = this.runtime(chatKey);
     return { state: { ...r.state }, options: r.options, version: r.version, turn: r.tracker.activeTurn, loaded: r.loaded,
       contextUsage: r.contextUsage ? { ...r.contextUsage } : undefined, lastTurnUsage: r.lastTurnUsage,
-      availableCommands: new Set(r.availableCommands) };
+      availableCommands: new Set([...r.availableCommands.values()].map(command => command.name)),
+      availableCommandList: [...r.availableCommands.values()].map(command => ({ ...command })) };
   }
   ensureSession(chatKey: string): Promise<void> { return this.control(chatKey, () => this.ensure(this.runtime(chatKey), chatKey)); }
   private async ensure(r: Runtime, chatKey: string): Promise<void> {
@@ -271,13 +297,24 @@ export class SessionManager {
     });
     return turn;
   }
+  async listNativeCommands(chatKey: string): Promise<AvailableCommand[]> {
+    // Read-only, including during a turn: never invalidate guarded recovery.
+    const r = this.runtime(chatKey);
+    if (!r.loaded) await this.ensureSession(chatKey);
+    if (!r.commandsReady) await this.waitForCommands(r);
+    return [...r.availableCommands.values()].map(command => ({ ...command }));
+  }
   nativeCommand(chatKey: string, text: string): Promise<boolean> {
+    const name = /^\/([A-Za-z][A-Za-z0-9_-]*)(?:\s|$)/.exec(text)?.[1];
+    if (!name || RESERVED_COMMANDS.has(name.toLowerCase())) return Promise.resolve(false);
     this.userInput(chatKey);
     return this.control(chatKey, async () => {
       const r = this.runtime(chatKey); await this.ensure(r, chatKey);
-      const name = /^\/([A-Za-z][A-Za-z0-9_-]*)(?:\s|$)/.exec(text)?.[1];
-      if (!name || (name !== "compact" && !r.availableCommands.has(name))) return false;
-      this.startPrompt(chatKey, r, text); return true;
+      const lowered = name.toLowerCase();
+      if (lowered !== "compact" && !r.commandsReady) await this.waitForCommands(r);
+      const canonical = r.availableCommands.get(lowered)?.name ?? (lowered === "compact" ? "compact" : undefined);
+      if (!canonical) return false;
+      this.startPrompt(chatKey, r, "/" + canonical + text.slice(name.length + 1)); return true;
     });
   }
   outboundBaseCwd(chatKey: string): string {
@@ -518,6 +555,7 @@ export class SessionManager {
   }
   async dispose(): Promise<void> {
     this.stopping = true; this.asyncOutput.dispose(); this.recovery.dispose(); this.watch.dispose();
+    for (const r of this.runtimes.values()) for (const done of [...r.commandsWaiters]) done();
     await this.client.dispose();
     for (const unsubscribe of this.unsubscribes) unsubscribe();
   }

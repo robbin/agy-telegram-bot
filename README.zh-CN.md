@@ -88,12 +88,15 @@ pnpm start
 | `/compact` | `[说明]` | 向当前会话发送 `/compact` 压缩上下文 |
 | `/usage` | | 通过 `agy -p /usage --output-format json` 查询账号模型额度 |
 | `/send` | `<path> [\| caption]` | 拉取本地文件或媒体（最大 50MB）；只读操作，运行中也可使用 |
+| `/commands` | | 查看当前会话原生命令及脱敏说明；只读查询，未加载会话时自动懒加载 |
 | `/help` | | 查看全部命令与使用说明 |
 
 补充说明：
 
 - 任务运行中直接发送普通文字即可插话纠偏（steer）。
-- 除内置命令外，当前会话通过 `available_commands_update` 公布的原生斜杠命令会自动透传给 `agy`。
+- 用 `/commands` 查看当前会话通过 `available_commands_update` 公布的原生命令，如 `/swarm`、`/teamwork`、`/boost`、`/plan`、`/goal`、`/grill-me`（以 agy 实际公布为准）；该只读查询不会暂停静默自动恢复。
+- 原生命令不区分大小写：公布 `swarm` 时，`/SWARM build` 会规范化为 `/swarm build` 透传。支持去掉匹配本 Bot 的 `@bot_username` 后缀，原样保留后续空格与多行参数（如 `/teamwork\n审查改动`）。未知命令会被拒绝，桥接器保留命令不会误透传；`/compact` 仍可独立使用。
+- 多 Agent 与并行工具进度在同一条纯文字占位消息中原地编辑：最多展示最近 3 项及其余数量、去重后的协作/完成/失败/取消计数，并在静默空窗期显示脱敏后的最近结束工具标题。运行满 15 秒后，耗时按 15 秒分桶更新，不新增心跳消息；审批、提问、取消和插话纠偏保留既有文案，主 turn 结束后的后台子 Agent 结果仍会自动推送。
 - 图片及 `PNG`/`JPEG`/`WebP`/`GIF` 图片文档（10MB 以内）会直接以 image block 发送；其他 10MB 以内文件会以 `0600` 权限保存到 `<activeSessionCwd>/.telegram-uploads/` 并在提示中附带路径供 Agent 读取。
 
 ## Agent 文件回传
