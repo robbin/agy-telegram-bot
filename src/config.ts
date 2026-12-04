@@ -26,6 +26,8 @@ export function validateCwd(path: string, roots: string[], stateFile: string, ho
   return cwd;
 }
 const envSchema = z.object({
+  MESSAGE_BATCH_MS: z.string().regex(/^\d+$/).transform(Number).pipe(z.number().int().min(0).max(10000)).default(1200),
+  ALBUM_DEBOUNCE_MS: z.string().regex(/^\d+$/).transform(Number).pipe(z.number().int().min(100).max(5000)).default(800),
   BOT_LOCALE: z.enum(["auto", "en", "zh"]).default("auto"),
   TELEGRAM_BOT_TOKEN: z.string().trim().min(1),
   TELEGRAM_ALLOWED_USER_IDS: z.string().trim().regex(/^[1-9]\d*(\s*,\s*[1-9]\d*)*$/),
@@ -43,6 +45,7 @@ const envSchema = z.object({
 });
 export interface Config {
   locale: LocalePreference;
+  messageBatchMs: number; albumDebounceMs: number;
   token: string; allowedIds: Set<number>; defaultCwd: string; stateFile: string;
   allowedCwdRoots: string[]; agyBinary: string; processPerSession: boolean;
   cancelTimeoutMs: number; startupTimeoutMs: number; quietNoticeMs: number;
@@ -62,7 +65,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, home = homedir(
   if (within(canonicalPath(stateFile), canonicalPath(defaultCwd))) throw new UiError(UiErrorCode.CwdContainsState);
   if (!roots.some(r => within(canonicalPath(defaultCwd), r))) throw new Error("默认目录不在允许范围内");
   mkdirSync(defaultCwd, { recursive: true, mode: 0o700 });
-  return { locale: e.BOT_LOCALE, token: e.TELEGRAM_BOT_TOKEN, allowedIds: new Set(ids),
+  return { messageBatchMs: e.MESSAGE_BATCH_MS, albumDebounceMs: e.ALBUM_DEBOUNCE_MS, locale: e.BOT_LOCALE, token: e.TELEGRAM_BOT_TOKEN, allowedIds: new Set(ids),
     defaultCwd: validateCwd(defaultCwd, roots, stateFile, home), stateFile,
     allowedCwdRoots: roots, agyBinary: e.AGY_BINARY,
     processPerSession: e.AGY_PROCESS_PER_SESSION === "true", cancelTimeoutMs: e.CANCEL_TIMEOUT_MS,

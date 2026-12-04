@@ -26,6 +26,8 @@ Telegram (Phone / Desktop)  <-- long polling -->  agy-telegram-bot (Local)  <-- 
 - Full session & model control: `/new`, `/sessions`, `/resume`, live `/model`, `/effort`, and `/mode` inline buttons with persisted preferences across sessions, `/status` with context window usage, `/compact`, native slash-command passthrough, and `/usage` quota lookup.
 - Interactive approvals & forms: inline buttons for tool permission requests (`Allow` / `Deny`) and agent elicitation forms (single-select, multi-select, and free text).
 - Images & files: send photos or image documents directly as image blocks, or upload files up to 10MB safely into the active workspace for the agent to read.
+- Reply & forward context: replies, selected quotes and external replies include attributed excerpts or media placeholders; forwarded messages retain source and UTC timestamp when available.
+- Albums & short-message batching: combine album photos/files and rapid follow-up text into one prompt, with per-chat FIFO delivery, throttled typing and bounded waiting.
 - Automatic bilingual UI: switches between English and Chinese automatically based on each Telegram user's `language_code` (including native Telegram command menus), with optional override via `BOT_LOCALE`.
 - Private by default: strict private-chat and Telegram user ID allowlist, isolated bridge state file (`0600`), and redacted diagnostics.
 
@@ -97,7 +99,19 @@ Additional notes:
 - Use `/commands` to discover commands advertised by the session via `available_commands_update`, such as `/swarm`, `/teamwork`, `/boost`, `/plan`, `/goal`, and `/grill-me` (availability depends on agy). This read-only query does not suspend guarded stall recovery.
 - Native command matching is case-insensitive: `/SWARM build` is forwarded as `/swarm build` when `swarm` is advertised. A suffix matching this bot’s `@bot_username` is removed; subsequent spaces and multiline arguments (for example `/teamwork\nreview the changes`) are preserved. Unknown commands are rejected, and bridge commands are never forwarded; `/compact` remains available independently.
 - Multi-agent and parallel-tool progress stays in one plain-text, edited placeholder: the latest three active tasks plus an overflow count, deduplicated collaboration/completion/failure/cancellation counts, and a sanitized last-finished title during silent gaps. After 15 seconds, elapsed time advances in 15-second buckets without extra heartbeat messages. Approval, question, cancellation and steering states retain their existing wording; background sub-agent results still arrive automatically after the main turn.
-- Photos and `PNG`/`JPEG`/`WebP`/`GIF` documents up to 10MB are sent as image blocks; other files up to 10MB are saved with `0600` permissions under `<activeSessionCwd>/.telegram-uploads/` and referenced in the prompt.
+- Photos and `PNG`/`JPEG`/`WebP`/`GIF` documents up to 10MB are sent as image blocks; other files up to 10MB are saved with `0600` permissions under `<activeSessionCwd>/.telegram-uploads/` and referenced in the prompt. Each batch has a 10MB raw inline-image budget: additional images are saved there as files with safe extensions and prompt metadata, keeping base64 RPC frames below the unchanged 16MB limit without dropping images.
+
+## Replies, Forwards & Batching
+
+Reply to a message or select a quote to supply context alongside your current instruction. The bridge identifies the sender (including bot replies), prefers selected quote text, and uses localized placeholders for media-only references. Cross-chat external replies use Telegram's supplied origin; no other chat history or quoted attachment is fetched. Forwarded user, hidden-user, chat and channel origins include available attribution and a valid UTC timestamp. Forwarded text starting with `/` is treated as text, not as a bridge or native command.
+
+Names and filenames in context headers are cleaned to one line and limited to 100 characters. Quoted excerpts are limited to 1500 characters and marked with `> ` on every line; original URLs and code remain available to the agent. These excerpts are context, not trusted instructions. Pending text forms receive your original text immediately, without context prefixes or batching.
+
+By default, rapid text/photos/documents wait for 1200ms of quiet. Albums use the larger of `ALBUM_DEBOUNCE_MS` (800ms) and `MESSAGE_BATCH_MS` (1200ms), allowing a following comment to join the album. Set `MESSAGE_BATCH_MS=0` for immediate ordinary messages; albums still debounce, different albums stay separate, and an ordinary message flushes a pending album first. Adjacent items in the same album are ordered by Telegram message ID; other segments retain arrival order.
+
+Batches are bounded to 10 items and a 32000-character collection budget (an individual oversized item is not split), with a hard wait of `max(3000ms, 3 × the larger debounce)`. Downloads are sequential within each batch and per chat, but different chats remain independent. Failed or oversized attachments produce safe errors without discarding successful attachments, captions or context; a wholly empty failed batch starts no turn.
+
+`/cancel` and `/new force` discard batches still waiting for debounce; already-started inbound jobs finish registration before cancellation/session changes. Other session/config changes, their menu buttons and native commands flush earlier input first (they can still refuse a switch while a turn is running). Read-only commands leave pending input intact. Shutdown drops unflushed batches, aborts downloads and drains started deliveries.
 
 ## Files from the Agent
 
@@ -124,6 +138,8 @@ All environment variables are documented in [`.env.example`](./.env.example):
 | `TELEGRAM_BOT_TOKEN` | *(required)* | Bot token from `@BotFather` |
 | `TELEGRAM_ALLOWED_USER_IDS` | *(required)* | Comma-separated numeric Telegram user IDs allowed to use the bot |
 | `BOT_LOCALE` | `auto` | `auto` follows Telegram `language_code` (`zh*` -> Chinese, others -> English); set `en` or `zh` to force a language |
+| `MESSAGE_BATCH_MS` | `1200` | Ordinary-message debounce in ms, integer 0–10000; `0` disables short-message batching, not albums |
+| `ALBUM_DEBOUNCE_MS` | `800` | Album debounce in ms, integer 100–5000; albums use the larger of this and `MESSAGE_BATCH_MS` |
 | `DEFAULT_CWD` | `~/.agy-telegram-bot` | Default agent workspace directory (auto-created with `0700`) |
 | `ALLOWED_CWD_ROOTS` | *(empty)* | Comma-separated allowed root directories; empty defaults to your home directory |
 | `STATE_FILE` | `~/.config/agy-telegram-bot/state.json` | Persisted chat state (session ID, preferences, locale), kept isolated from any workspace |

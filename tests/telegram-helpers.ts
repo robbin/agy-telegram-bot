@@ -15,9 +15,9 @@ const botInfo: Bot["botInfo"] = { id: 42, is_bot: true, first_name: "fixture", u
   can_read_all_group_messages: false, supports_inline_queries: false, can_connect_to_business: false, has_main_web_app: false,
   has_topics_enabled: false, allows_users_to_create_topics: false, supports_guest_queries: false,
   needs_inline_query_location: false, has_topic_sidebar: false, can_manage_bots: false, supports_join_request_queries: false };
-export function mockTelegram(t: TestContext, services: BotServices = {}, mode = "phase2", options: { locale?: LocalePreference; languageCode?: string; allowedIds?: number[]; asyncOutput?: AsyncOutputOptions } & RecoveryOptions = {}) {
+export function mockTelegram(t: TestContext, services: BotServices = {}, mode = "phase2", options: { messageBatchMs?: number; albumDebounceMs?: number; locale?: LocalePreference; languageCode?: string; allowedIds?: number[]; asyncOutput?: AsyncOutputOptions } & RecoveryOptions = {}) {
   const h = setup(t, { mode, ...options });
-  const ui = createTelegramBot({ token: TEST_TOKEN, allowedIds: new Set(options.allowedIds ?? [1]), agyBinary: "offline-agy", locale: options.locale }, h.manager,
+  const ui = createTelegramBot({ token: TEST_TOKEN, allowedIds: new Set(options.allowedIds ?? [1]), agyBinary: "offline-agy", locale: options.locale, messageBatchMs: options.messageBatchMs, albumDebounceMs: options.albumDebounceMs }, h.manager,
     () => ({ version: "1.5.22", pid: h.client.pid, connected: h.client.connected }), {
       fetch: async () => { throw new Error("offline test: fetch not mocked"); },
       queryUsage: async () => { throw new Error("offline test: usage not mocked"); }, ...services,

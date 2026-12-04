@@ -3,6 +3,8 @@ import type { PromptContentBlock } from "../acp/types.js";
 import { t, type Locale, type AttachmentErrorCode } from "../i18n.js";
 
 export const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+// Total raw inline bytes per prompt, leaving room for base64 and metadata below 16MB.
+export const MAX_INLINE_IMAGE_BYTES = MAX_ATTACHMENT_BYTES;
 export const ATTACHMENT_TOO_LARGE = "attachmentTooLarge" as const;
 export const ATTACHMENT_DOWNLOAD_FAILED = "attachmentDownloadFailed" as const;
 export const IMAGE_MIME_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);

@@ -7,7 +7,7 @@ import { redact, log } from "../logger.js";
 import { StateStore, type ChatState } from "./state-store.js";
 import { TurnTracker, type ActiveTurn, type TurnOutcome } from "./turn-tracker.js";
 import { parseQuestionForm, questionTextTarget, type PendingQuestion } from "./questions.js";
-import { UiError, UiErrorCode, documentPrompt, resolveLocale, type Locale, type CardStatus, type NoticeCode } from "../i18n.js";
+import { t, UiError, UiErrorCode, documentPrompt, resolveLocale, type Locale, type CardStatus, type NoticeCode } from "../i18n.js";
 import { saveUpload, UPLOAD_FAILED } from "./uploads.js";
 import { prepareOutboundFile, type OutboundFile } from "./outbound-files.js";
 import { Recovery, type RecoveryOptions } from "./recovery.js";
@@ -30,6 +30,11 @@ export type BridgeEvent =
   | { kind: "question-update"; chatKey: string; question: PendingQuestion }
   | { kind: "question-end"; chatKey: string; question: PendingQuestion }
   | { kind: "notice"; chatKey: string; code: NoticeCode; values?: Record<string, number> };
+export interface InboundBatch {
+  images: Array<{ data: Buffer; mimeType: string }>;
+  documents: Array<{ data: Buffer; name: string; mimeType: string }>;
+  text?: string;
+}
 export interface AvailableCommand { name: string; description?: string }
 const RESERVED_COMMANDS = new Set([
   "help", "new", "cancel", "cwd", "status", "model", "effort", "mode", "sessions", "resume", "usage", "send", "commands",
@@ -338,6 +343,29 @@ export class SessionManager {
       this.startPrompt(chatKey, r, documentPrompt(this.locale(chatKey), path, mime, data.byteLength, caption));
     });
   }
+  submitBatch(chatKey: string, batch: InboundBatch): Promise<void> {
+    this.userInput(chatKey);
+    return this.control(chatKey, async () => {
+      if ([...batch.images, ...batch.documents].some(file => file.data.byteLength > 10 * 1024 * 1024) ||
+        batch.images.reduce((bytes, image) => bytes + image.data.byteLength, 0) > 10 * 1024 * 1024)
+        throw new UiError(UPLOAD_FAILED);
+      if (!batch.images.length && !batch.documents.length && !batch.text) return;
+      const r = this.runtime(chatKey); await this.ensure(r, chatKey);
+      if (r.tracker.activeTurn?.canceling) throw new UiError(UiErrorCode.Canceling);
+      const locale = this.locale(chatKey), parts = batch.text ? [batch.text] : [];
+      for (const doc of batch.documents) {
+        const path = saveUpload(this.cwd(r.state.activeSessionCwd!), doc.name, doc.data);
+        const mime = doc.mimeType.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, "").slice(0, 100);
+        parts.push(documentPrompt(locale, path, mime, doc.data.byteLength));
+      }
+      const finalText = parts.join("\n\n");
+      const content: string | PromptContentBlock[] = batch.images.length ? [
+        ...batch.images.map(image => ({ type: "image" as const, data: image.data.toString("base64"), mimeType: image.mimeType })),
+        { type: "text", text: finalText || (batch.images.length === 1 ? t(locale, "imagePrompt") : t(locale, "imagesPrompt", { count: batch.images.length })) },
+      ] : finalText;
+      this.startPrompt(chatKey, r, content);
+    });
+  }
   cancel(chatKey: string): Promise<boolean> {
     this.userInput(chatKey);
     return this.control(chatKey, () => this.cancelRuntime(chatKey, this.runtime(chatKey)));
@@ -483,6 +511,9 @@ export class SessionManager {
       }
     }
     return "invalid";
+  }
+  hasPendingTextQuestion(chatKey: string): boolean {
+    return [...this.questions.values()].some(q => q.chatId === chatKey && !!questionTextTarget(q.form));
   }
   async answerQuestionText(chatKey: string, text: string): Promise<boolean> {
     const q = [...this.questions.values()].find(q => q.chatId === chatKey && questionTextTarget(q.form));

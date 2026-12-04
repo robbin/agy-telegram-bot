@@ -9,7 +9,10 @@ import { OutboundFileError, extractOutboundFiles, parseOutboundRequest, safeOutb
 import { sendOutboundFile } from "./outbound.js";
 import { telegramRetry, sendFormatted, splitText, formatContextUsage } from "./formatter.js";
 import { queryUsage, formatUsageResult, type UsageResult } from "../acp/usage.js";
-import { AttachmentError, downloadAttachment, imagePrompt, IMAGE_MIME_TYPES, type AttachmentSource } from "./attachments.js";
+import { AttachmentError, downloadAttachment, imagePrompt, IMAGE_MIME_TYPES, MAX_INLINE_IMAGE_BYTES, type AttachmentSource } from "./attachments.js";
+import { InboundBatcher, type InboundEntry } from "./inbound-batcher.js";
+import { applyMessageContext, extractMessageContext, hasForwardOrigin } from "./context.js";
+import type { InboundBatch } from "../bridge/session-manager.js";
 import { commands, help, t, resolveLocale, UiError, formatUiError, formatCardStatus, type MessageKey } from "../i18n.js";
 
 export function isAuthorized(chat: { type: string } | undefined, from: { id: number } | undefined, allowedIds: Set<number>): boolean {
@@ -23,7 +26,7 @@ interface Menu {
 interface SessionMenu { messageId: number; expires: number; sessions: SessionInfo[]; version: number }
 const MENU_TTL = 10 * 60 * 1000;
 export interface BotServices { fetch?: typeof globalThis.fetch; queryUsage?: typeof queryUsage }
-export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> & Partial<Pick<Config, "agyBinary" | "locale">>, manager: SessionManager,
+export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> & Partial<Pick<Config, "agyBinary" | "locale" | "messageBatchMs" | "albumDebounceMs">>, manager: SessionManager,
   backend: () => { version: string; pid?: number; connected: boolean }, services: BotServices = {}) {
   const bot = new Bot(config.token);
   const menus = new Map<string, Menu>();
@@ -161,7 +164,9 @@ export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> &
     // Remember language even for authorized updates without a matching business handler.
     await safe(async () => {
       manager.setLocale(key(ctx), resolveLocale(ctx.from?.language_code, config.locale ?? "auto", manager.locale(key(ctx))));
-      await next();
+      // Forwarded slash text bypasses registered commands, even when Telegram supplies command entities.
+      if (ctx.message?.text && hasForwardOrigin(ctx.message)) await receiveText(ctx);
+      else await next();
     })(ctx);
   });
   const key = (ctx: Context) => String(ctx.chat!.id);
@@ -185,6 +190,95 @@ export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> &
       try { await reply(ctx, message); } catch { log("telegram_error"); }
     }
   };
+  interface InboundItem extends InboundEntry { text: string; source?: AttachmentSource }
+  const inboundJobs = new Map<string, Promise<void>>();
+  let stopping = false;
+  const inboundOrdered = (chatKey: string, action: () => Promise<void>): Promise<void> => {
+    const job = (inboundJobs.get(chatKey) ?? Promise.resolve()).catch(() => {}).then(action).catch(async error => {
+      log("telegram_error");
+      try { await send(chatKey, error instanceof UiError || error instanceof AttachmentError
+        ? formatUiError(error.code, manager.locale(chatKey)) : tr(chatKey, "genericError")); }
+      catch { log("telegram_error"); }
+    });
+    inboundJobs.set(chatKey, job); deliver(job);
+    void job.finally(() => { if (inboundJobs.get(chatKey) === job) inboundJobs.delete(chatKey); });
+    return job;
+  };
+  const submitInbound = async (chatKey: string, items: InboundItem[]) => {
+    if (stopping || usageAbort.signal.aborted) return;
+    const batch: InboundBatch = { images: [], documents: [] };
+    const texts = items.map(item => item.text).filter(Boolean);
+    batch.text = texts.join("\n\n");
+    let inlineImageBytes = 0;
+    for (const item of items) {
+      if (stopping || usageAbort.signal.aborted) return;
+      const source = item.source;
+      if (!source) continue;
+      let data: Buffer;
+      try {
+        data = await downloadAttachment(config.token, source, {
+          // grammy exposes legacy AbortSignal typings; Node implements the same listener contract.
+          getFile: fileId => bot.api.getFile(fileId, usageAbort.signal as unknown as Parameters<typeof bot.api.getFile>[1]),
+          fetch: services.fetch, signal: usageAbort.signal,
+        });
+      } catch (error) {
+        if (stopping || usageAbort.signal.aborted) return;
+        log("telegram_error");
+        try { await send(chatKey, error instanceof AttachmentError ? formatUiError(error.code, manager.locale(chatKey)) : tr(chatKey, "genericError")); }
+        catch { log("telegram_error"); }
+        continue;
+      }
+      if (source.image && inlineImageBytes + data.byteLength <= MAX_INLINE_IMAGE_BYTES) {
+        inlineImageBytes += data.byteLength; batch.images.push({ data, mimeType: source.mimeType });
+      } else {
+        const extension = ({ "image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp", "image/gif": ".gif" } as Record<string, string>)[source.mimeType] ?? ".bin";
+        batch.documents.push({ data, mimeType: source.mimeType, name: source.image ? "image-" + item.messageId + extension : source.name ?? "document" });
+      }
+    }
+    if (stopping || usageAbort.signal.aborted) return;
+    if (!batch.images.length && !batch.documents.length && !batch.text) return;
+    // Keep the original public single-message entry points and byte-for-byte prompt contract.
+    if (items.length === 1 && !items[0]!.mediaGroupId) {
+      if (batch.documents.length === 1) {
+        const doc = batch.documents[0]!;
+        await manager.document(chatKey, doc.data, doc.name, doc.mimeType, batch.text);
+      } else if (batch.images.length === 1) {
+        const image = batch.images[0]!;
+        await manager.prompt(chatKey, imagePrompt(image.data, image.mimeType, batch.text, manager.locale(chatKey)));
+      } else await manager.prompt(chatKey, batch.text!);
+    } else await manager.submitBatch(chatKey, batch);
+  };
+  const batcher = new InboundBatcher<InboundItem>({
+    messageBatchMs: config.messageBatchMs ?? 0, albumDebounceMs: config.albumDebounceMs ?? 800,
+    onFlush: (chatKey, items) => inboundOrdered(chatKey, () => submitInbound(chatKey, items)),
+    onTyping: chatKey => deliver(bot.api.sendChatAction(chatKey, "typing")),
+    onError: () => { log("telegram_error"); },
+  });
+  const flushInbound = async (chatKey: string) => {
+    await batcher.flush(chatKey);
+    await inboundJobs.get(chatKey);
+  };
+  const enqueue = (ctx: Context, source?: AttachmentSource) => {
+    if (stopping) return;
+    const chatKey = key(ctx), message = ctx.message!;
+    manager.userInput(chatKey);
+    const text = applyMessageContext(message.text ?? message.caption ?? "",
+      extractMessageContext(message, { locale: manager.locale(chatKey), botId: bot.isInited() ? bot.botInfo.id : undefined }));
+    return batcher.enqueue(chatKey, { messageId: message.message_id, mediaGroupId: message.media_group_id, textLength: text.length, text, source });
+  };
+  const receiveText = async (ctx: Context) => {
+    const text = ctx.message!.text!, chatKey = key(ctx);
+    if (!hasForwardOrigin(ctx.message!) && text.startsWith("/")) {
+      const command = /^\/([A-Za-z][A-Za-z0-9_-]*)(?:@([A-Za-z0-9_]+))?(?=\s|$)/.exec(text);
+      if (command?.[2] && command[2].toLowerCase() !== bot.botInfo.username?.toLowerCase()) return;
+      const native = command ? "/" + command[1] + text.slice(command[0].length) : text;
+      manager.userInput(chatKey); await flushInbound(chatKey);
+      if (!await manager.nativeCommand(chatKey, native)) await reply(ctx, ct(ctx, "unknownCommand"));
+      return;
+    }
+    if (manager.hasPendingTextQuestion(chatKey) && await manager.answerQuestionText(chatKey, text)) return;
+    await enqueue(ctx);
+  };
   const argument = (ctx: Context) => typeof ctx.match === "string" ? ctx.match.trim() : "";
   const summary = (chatKey: string) => {
     const s = manager.snapshot(chatKey);
@@ -202,6 +296,7 @@ export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> &
     await sendFiles(key(ctx), [parseOutboundRequest(body)], 0);
   }));
   bot.command("compact", safe(async ctx => {
+    manager.userInput(key(ctx)); await flushInbound(key(ctx));
     const arg = argument(ctx);
     await manager.prompt(key(ctx), "/compact" + (arg ? " " + arg : ""));
   }));
@@ -220,14 +315,18 @@ export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> &
   }));
   bot.command("new", safe(async ctx => {
     let arg = argument(ctx); const force = /^force(?:\s|$)/.test(arg);
-    if (force) arg = arg.replace(/^force\s*/, "");
+    if (force) { arg = arg.replace(/^force\s*/, ""); batcher.drop(key(ctx)); }
+    manager.userInput(key(ctx)); await flushInbound(key(ctx));
     await manager.newSession(key(ctx), arg || undefined, force);
     await reply(ctx, ct(ctx, "newSession") + "\n" + summary(key(ctx)));
   }));
   bot.command("cancel", safe(async ctx => {
-    if (!await manager.cancel(key(ctx))) await reply(ctx, ct(ctx, "noTask"));
+    const dropped = batcher.drop(key(ctx));
+    manager.userInput(key(ctx)); await flushInbound(key(ctx));
+    if (!await manager.cancel(key(ctx))) await reply(ctx, ct(ctx, dropped ? "cancelled" : "noTask"));
   }));
   bot.command("cwd", safe(async ctx => {
+    await flushInbound(key(ctx));
     const arg = argument(ctx);
     if (arg) { await manager.setCwd(key(ctx), arg); await reply(ctx, ct(ctx, "cwdUpdated")); }
     else { const s = manager.snapshot(key(ctx)).state; await reply(ctx, ct(ctx, "cwdView", { cwd: s.activeSessionCwd ?? ct(ctx, "notCreated"), defaultCwd: s.defaultCwd })); }
@@ -243,7 +342,7 @@ export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> &
   }));
   for (const [command, id, prefix] of [["model", "model", "m"], ["effort", "thought_level", "e"], ["mode", "mode", "md"]] as const) {
     bot.command(command, safe(async ctx => {
-      const chatKey = key(ctx); await manager.ensureSession(chatKey);
+      const chatKey = key(ctx); await flushInbound(chatKey); await manager.ensureSession(chatKey);
       const s = manager.snapshot(chatKey), option = s.options.find(o => o.id === id);
       if (!option) { await reply(ctx, ct(ctx, id === "thought_level" ? "effortUnsupported" : "configUnsupported")); return; }
       const arg = argument(ctx).toLowerCase();
@@ -275,7 +374,7 @@ export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> &
   }));
   bot.command("resume", safe(async ctx => {
     const chatKey = key(ctx), cached = sessionMenus.get(chatKey);
-    manager.userInput(chatKey);
+    manager.userInput(chatKey); await flushInbound(chatKey);
     const session = await manager.resolveSession(chatKey, argument(ctx), cached && cached.expires > Date.now() ? cached.sessions : []);
     await manager.resumeSession(chatKey, session); await reply(ctx, ct(ctx, "resumed") + "\n" + summary(chatKey));
   }));
@@ -293,6 +392,7 @@ export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> &
       const ok = await manager.approve(chatKey, permission[1]!, Number(permission[2]));
       await ack(ok ? ct(ctx, "approvalSubmitted") : ct(ctx, "approvalExpired")); return;
     }
+    await flushInbound(chatKey);
     const messageId = ctx.callbackQuery!.message?.message_id, s = manager.snapshot(chatKey);
     if (/^r:\d+$/.test(data)) {
       const menu = sessionMenus.get(chatKey), session = menu?.sessions[Number(data.slice(2))];
@@ -311,35 +411,15 @@ export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> &
     await manager.setConfig(chatKey, choice.id, choice.value);
     await reply(ctx, ct(ctx, "configSet", { id: choice.id, value: choice.value, next: manager.snapshot(chatKey).turn ? ct(ctx, "nextTurn") : "" }));
   }));
-  bot.on("message:text", safe(async ctx => {
-    const text = ctx.message!.text!;
-    if (text.startsWith("/")) {
-      const command = /^\/([A-Za-z][A-Za-z0-9_-]*)(?:@([A-Za-z0-9_]+))?(?=\s|$)/.exec(text);
-      if (command?.[2] && command[2].toLowerCase() !== bot.botInfo.username?.toLowerCase()) return;
-      const native = command ? "/" + command[1] + text.slice(command[0].length) : text;
-      if (!await manager.nativeCommand(key(ctx), native)) await reply(ctx, ct(ctx, "unknownCommand"));
-      return;
-    }
-    if (!await manager.answerQuestionText(key(ctx), text)) await manager.prompt(key(ctx), text);
-  }));
-  const attachment = async (ctx: Context, source: AttachmentSource) => {
-    manager.userInput(key(ctx));
-    const data = await downloadAttachment(config.token, source, {
-      // grammy exposes legacy AbortSignal typings; Node 24 provides the same abort-listener contract.
-      getFile: fileId => bot.api.getFile(fileId, usageAbort.signal as unknown as Parameters<typeof bot.api.getFile>[1]),
-      fetch: services.fetch, signal: usageAbort.signal,
-    });
-    if (source.image) await manager.prompt(key(ctx), imagePrompt(data, source.mimeType, ctx.message?.caption, manager.locale(key(ctx))));
-    else await manager.document(key(ctx), data, source.name ?? "document", source.mimeType, ctx.message?.caption);
-  };
+  bot.on("message:text", safe(receiveText));
   bot.on("message:photo", safe(async ctx => {
     const photos = ctx.message!.photo!;
     const photo = photos.reduce((best, candidate) => candidate.width * candidate.height > best.width * best.height ? candidate : best);
-    await attachment(ctx, { fileId: photo.file_id, size: photo.file_size, image: true, mimeType: "image/jpeg" });
+    await enqueue(ctx, { fileId: photo.file_id, size: photo.file_size, image: true, mimeType: "image/jpeg" });
   }));
   bot.on("message:document", safe(async ctx => {
     const doc = ctx.message!.document!, mimeType = doc.mime_type?.toLowerCase() ?? "application/octet-stream";
-    await attachment(ctx, { fileId: doc.file_id, size: doc.file_size, name: doc.file_name, mimeType, image: IMAGE_MIME_TYPES.has(mimeType) });
+    await enqueue(ctx, { fileId: doc.file_id, size: doc.file_size, name: doc.file_name, mimeType, image: IMAGE_MIME_TYPES.has(mimeType) });
   }));
   bot.on("message", safe(ctx => reply(ctx, ct(ctx, "unsupportedMessage"))));
   bot.catch(() => { log("telegram_error"); });
@@ -354,12 +434,14 @@ export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> &
         await telegramRetry(() => bot.api.setMyCommands(commands("zh"), { language_code: "zh" }));
       }
     },
-    abortPendingOperations: () => usageAbort.abort(),
+    abortPendingOperations: () => { stopping = true; batcher.dispose(); usageAbort.abort(); },
     dispose: async () => {
-      unsubscribe(); usageAbort.abort();
+      stopping = true; batcher.dispose(); usageAbort.abort();
+      await Promise.allSettled([...inboundJobs.values()]);
+      unsubscribe();
       if (usageJob) await usageJob.catch(() => {});
       await Promise.allSettled([...renderers.values()].map(r => r.dispose()));
-      await Promise.allSettled([...deliveries]);
+      while (deliveries.size) await Promise.allSettled([...deliveries]);
     },
   };
 }
