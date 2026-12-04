@@ -1,3 +1,4 @@
+import { homedir } from "node:os";
 // A deliberately small Markdown subset, not a general-purpose CommonMark renderer.
 // Parse source tokens before escaping; generated HTML is never parsed as Markdown.
 export interface Fence { marker: string; info: string }
@@ -56,6 +57,24 @@ function safeUrl(url: string): boolean {
   if (!/^https?:\/\//i.test(url) || /[\s\u0000-\u001f\u007f]/.test(url)) return false;
   try { return !!new URL(url).hostname; } catch { return false; }
 }
+function fileLinkHtml(label: string, url: string, depth: number, home = homedir()): string | undefined {
+  if (/[\u0000-\u001f\u007f]/.test(url)) return;
+  const match = /^file:\/\/(?:localhost)?(\/[^#\r\n]*)(#[^\r\n]*)?$/i.exec(url);
+  if (!match) return;
+  let path = match[1]!;
+  try { path = decodeURIComponent(path); } catch { /* keep raw path if percent-encoding is malformed */ }
+  const fragment = match[2] ?? "";
+  if (/[\u0000-\u001f\u007f]/.test(path)) return;
+  const normalizedHome = home.replace(/\/+$/, "");
+  const displayPath = normalizedHome && (path === normalizedHome || path.startsWith(normalizedHome + "/"))
+    ? "~" + path.slice(normalizedHome.length) : path;
+  const target = displayPath + fragment;
+  const name = path.split("/").filter(Boolean).at(-1) ?? "";
+  const plainLabel = label.trim().replace(/^`(.*)`$/, "$1").trim();
+  const redundant = !plainLabel || [name, displayPath, path].some(value => value && (plainLabel === value || plainLabel === value + fragment));
+  const code = "<code>" + escapeHtml(target) + "</code>";
+  return redundant ? code : inlineHtml(label, depth + 1, false) + " (" + code + ")";
+}
 const wordOrPath = /[\p{L}\p{N}_/\\*]/u;
 function canOpen(text: string, i: number, marker: string): boolean {
   const after = text[i + marker.length];
@@ -92,7 +111,7 @@ function inlineHtml(text: string, depth = 0, links = true): string {
     const link = links ? linkSpan(text, i) : undefined;
     if (link) {
       html += safeUrl(link.url) ? '<a href="' + escapeAttribute(link.url) + '">' + inlineHtml(link.body, depth + 1, false) + "</a>"
-        : escapeHtml(text.slice(i, link.end));
+        : fileLinkHtml(link.body, link.url, depth) ?? escapeHtml(text.slice(i, link.end));
       i = link.end; continue;
     }
     let matched = false;

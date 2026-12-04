@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { homedir } from "node:os";
 import { splitText, toSafeHtml, sendFormatted, telegramRetry, renderTables } from "../src/telegram/formatter.js";
 import { displayWidth } from "../src/telegram/markdown.js";
 import { ProgressRenderer } from "../src/telegram/progress-renderer.js";
@@ -89,6 +90,41 @@ test("links balance parentheses, escape attributes and labels, and reject unsafe
   assert.equal(toSafeHtml('[x](https://x/"onmouseover="bad)'), '<a href="https://x/&quot;onmouseover=&quot;bad">x</a>');
   assert.equal(toSafeHtml('<img src=x onerror="bad"> &lt;b&gt;'), '&lt;img src=x onerror="bad"&gt; &amp;lt;b&amp;gt;');
   assert.equal(toSafeHtml("[unclosed](https://x/(a)"), "[unclosed](https://x/(a)");
+});
+test("local file:// links render as copyable monospace paths with ~/ home folding", () => {
+  const home = homedir().replace(/\/+$/, "");
+  assert.equal(
+    toSafeHtml(`[SKILL.md](file://${home}/.gemini/skills/guide/SKILL.md)`),
+    "<code>~/.gemini/skills/guide/SKILL.md</code>",
+  );
+  assert.equal(
+    toSafeHtml(`[SKILL.md](file://${home}/.gemini/skills/guide/SKILL.md#L10-L20)`),
+    "<code>~/.gemini/skills/guide/SKILL.md#L10-L20</code>",
+  );
+  assert.equal(
+    toSafeHtml(`[使用手册](file://${home}/.gemini/skills/my%20guide/SKILL.md#L5)`),
+    "使用手册 (<code>~/.gemini/skills/my guide/SKILL.md#L5</code>)",
+  );
+  assert.equal(
+    toSafeHtml(`[**配置**](file:///etc/hosts)`),
+    "<b>配置</b> (<code>/etc/hosts</code>)",
+  );
+  assert.equal(
+    toSafeHtml(`[notes.md](file://${home}2/notes.md)`),
+    `<code>${home}2/notes.md</code>`,
+  );
+  assert.equal(
+    toSafeHtml("[bad](file://evil.example/share/a.txt)"),
+    "[bad](file://evil.example/share/a.txt)",
+  );
+  assert.equal(
+    toSafeHtml(`[x](file://${home}/a%00b)`),
+    `[x](file://${home}/a%00b)`,
+  );
+  assert.equal(
+    toSafeHtml(`[x](file://${home}/<b>tag</b>)`),
+    "x (<code>~/&lt;b&gt;tag&lt;/b&gt;</code>)",
+  );
 });
 const pairs = "| 项目 | 值 |\n| :--- | ---: |\n| 模型 | agy |\n| 状态 | 就绪 |";
 const grid = "| 名称 | CPU | RAM |\n| :--- | ---: | ---: |\n| 本机 | 8 | 16G |\n| Mac | 12 | 32G |";
