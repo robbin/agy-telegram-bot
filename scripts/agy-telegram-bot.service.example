@@ -1,0 +1,18 @@
+[Unit]
+Description=AGY Telegram Bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/path/to/agy-telegram-bot
+ExecStart=/path/to/node --env-file=/path/to/agy-telegram-bot/.env /path/to/agy-telegram-bot/dist/index.js
+Environment=PATH=/home/YOUR_USER/.local/bin:/usr/local/bin:/usr/bin:/bin
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=15
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

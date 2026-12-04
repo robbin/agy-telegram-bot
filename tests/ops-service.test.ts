@@ -1,0 +1,364 @@
+import test, { type TestContext } from "node:test";
+import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import { dirname, resolve } from "node:path";
+import { temp } from "./helpers.js";
+import { loadConfig } from "../src/config.js";
+import {
+  childEnvironment, createDependencies, isTransient, parseArgs, parseDotEnv, persistentPath,
+  renderLaunchdPlist, renderSystemdUnit, resolvePersistentNode, runService, safeLogs,
+  type CommandResult, type RenderOptions,
+} from "../src/ops/service.js";
+
+const token = "987654321:TEST_ONLY_NEVER_PRINT_THIS_SECRET";
+const ids = "876543219,765432198";
+const otherSecret = "TEST_ONLY_OTHER_API_SECRET";
+function fixture(t: TestContext, platform = "darwin") {
+  const root = temp(t), home = resolve(root, "home"), repo = resolve(root, "repo");
+  const node = resolve(home, "persistent/bin/node"), envFile = resolve(repo, ".env");
+  fs.mkdirSync(dirname(node), { recursive: true }); fs.writeFileSync(node, "fake executable", { mode: 0o755 });
+  fs.mkdirSync(resolve(repo, "dist"), { recursive: true }); fs.writeFileSync(resolve(repo, "dist/index.js"), "// fixture");
+  const envText = `# Offline fixture\nTELEGRAM_BOT_TOKEN='${token}'\nTELEGRAM_ALLOWED_USER_IDS="${ids}"\nEXTRA_API_KEY=${otherSecret}\n`;
+  fs.writeFileSync(envFile, envText, { mode: 0o600 });
+  const calls: { binary: string; args: string[]; env: NodeJS.ProcessEnv }[] = [];
+  const replies = new Map<string, CommandResult>();
+  const deps = createDependencies({
+    platform, home, repoRoot: repo, cwd: repo, execPath: node, uid: 501,
+    env: { HOME: home, PATH: "/usr/bin:/bin:/tmp/transient:/session/fnm_multishells/one/bin", TELEGRAM_BOT_TOKEN: token,
+      TELEGRAM_ALLOWED_USER_IDS: ids, PRIVATE_API_KEY: otherSecret, NODE_OPTIONS: "--require=unsafe" },
+    fs: { ...fs },
+    run: (binary, args, env) => {
+      calls.push({ binary, args, env });
+      for (const key of ["TELEGRAM_BOT_TOKEN", "TELEGRAM_ALLOWED_USER_IDS", "PRIVATE_API_KEY", "NODE_OPTIONS"]) assert.equal(env[key], undefined);
+      const reply = replies.get(binary); if (reply) return reply;
+      if (binary === node) return { code: 0, stdout: "v24.18.0\n" };
+      if (binary === "agy") return { code: 0, stdout: "agy 1.5.15\n" };
+      if (binary === "launchctl") return { code: 0, stdout: `"PID" = 42;\n"LastExitStatus" = 0;\n${token}\n${ids}` };
+      if (binary === "systemctl") return { code: 0, stdout: `Active: active (running)\n${token}\n${ids}` };
+      if (binary === "journalctl") return { code: 0, stdout: `prefix {"event":"started","pid":42,"secret":"${token}"}\n${ids}\n${otherSecret}\n` };
+      throw new Error("Unexpected probe (test refuses real processes)");
+    },
+  });
+  const label = platform === "darwin" ? "com.agy-telegram-bot.service" : "agy-telegram-bot";
+  const target = resolve(home, platform === "darwin" ? "Library/LaunchAgents/" + label + ".plist" : ".config/systemd/user/" + label + ".service");
+  const logFile = resolve(home, "Library/Logs", label + ".log");
+  const call = async (...args: string[]) => {
+    const result = await runService(args, deps);
+    for (const secret of [token, ids, ...ids.split(","), otherSecret]) assert.ok(!result.output.includes(secret), "output leaked a fixture secret");
+    return result;
+  };
+  const serviceCalls = () => calls.filter(c => ["launchctl", "systemctl", "journalctl"].includes(c.binary)).map(c => [c.binary, ...c.args]);
+  return { root, home, repo, node, envFile, envText, deps, calls, replies, label, target, logFile, call, serviceCalls };
+}
+function snapshot(root: string): string {
+  const entries: unknown[] = [];
+  const visit = (path: string) => {
+    const stat = fs.lstatSync(path);
+    entries.push([path, stat.mode, stat.isFile() ? fs.readFileSync(path, "utf8") : null]);
+    if (stat.isDirectory()) for (const name of fs.readdirSync(path).sort()) visit(resolve(path, name));
+  };
+  visit(root); return JSON.stringify(entries);
+}
+const renderOptions: RenderOptions = {
+  label: "com.example.bot", nodePath: "/opt/node/bin/node", envFile: "/repo/.env", distEntry: "/repo/dist/index.js",
+  repoRoot: "/repo", logFile: "/home/example/Library/Logs/bot.log",
+  path: ["/opt/node/bin", "/usr/bin", "/usr/bin", "/home/example/fnm_multishells/123/bin", "/tmp/bin", "/home/example/.cache/bin"],
+};
+
+test("systemd example is generic, complete, env-file only and contains no personal paths", () => {
+  const unit = fs.readFileSync(resolve("scripts/agy-telegram-bot.service.example"), "utf8");
+  for (const value of ["[Unit]", "Description=AGY Telegram Bot", "After=network-online.target", "Wants=network-online.target",
+    "Type=simple", "WorkingDirectory=/path/to/agy-telegram-bot",
+    "ExecStart=/path/to/node --env-file=/path/to/agy-telegram-bot/.env /path/to/agy-telegram-bot/dist/index.js",
+    "Environment=PATH=/home/YOUR_USER/.local/bin:/usr/local/bin:/usr/bin:/bin", "Restart=on-failure", "RestartSec=10",
+    "TimeoutStopSec=15", "StandardOutput=journal", "StandardError=journal", "WantedBy=default.target"]) assert.ok(unit.includes(value), value);
+  assert.doesNotMatch(unit, /TELEGRAM_|TOKEN|SECRET|robbin|\/Users\/|EnvironmentFile=/);
+});
+test("plist XML escapes every special character, has required lifecycle fields and persistent deduplicated PATH", () => {
+  const plist = renderLaunchdPlist({ ...renderOptions, repoRoot: '/repo/a & <b> "c" \'d\'' });
+  assert.ok(plist.includes('/repo/a &amp; &lt;b&gt; &quot;c&quot; &apos;d&apos;'));
+  for (const value of ["--env-file=/repo/.env", "/repo/dist/index.js", "<key>RunAtLoad</key><true/>", "<key>KeepAlive</key><true/>",
+    "<key>ThrottleInterval</key><integer>10</integer>", "<key>ExitTimeOut</key><integer>15</integer>", "StandardOutPath", "StandardErrorPath"])
+    assert.ok(plist.includes(value), value);
+  assert.ok(plist.includes("/opt/node/bin:/usr/bin</string>"));
+  assert.doesNotMatch(plist, /fnm_multishells|\/tmp\/|\.cache|TELEGRAM_|SECRET/);
+});
+test("systemd quotes whitespace, backslash, quotes, percent specifiers and ExecStart dollars without shell expansion", () => {
+  const unit = renderSystemdUnit({ ...renderOptions, repoRoot: '/repo/a "b"\\%h$HOME', envFile: "/repo/$HOME%h file.env", path: ["/opt/$literal%h bin"] });
+  assert.ok(unit.includes(String.raw`WorkingDirectory="/repo/a \"b\"\\%%h$HOME"`));
+  assert.ok(unit.includes('"--env-file=/repo/$$HOME%%h file.env"'));
+  assert.ok(unit.includes('Environment="PATH=/opt/$literal%%h bin"'));
+  assert.ok(unit.includes('ExecStart="/opt/node/bin/node"'));
+  assert.doesNotMatch(unit, /TELEGRAM_|SECRET|fnm_multishells/);
+});
+test("renderers and CLI reject unsafe labels and all control/newline paths without reflecting them", () => {
+  for (const label of ["../evil", "", "white space", "-option", "a/b", "a\nb", "a".repeat(129)]) {
+    assert.throws(() => parseArgs(["install", "--label", label]));
+    for (const render of [renderLaunchdPlist, renderSystemdUnit]) assert.throws(() => render({ ...renderOptions, label }));
+  }
+  for (const value of ["/a\nb", "/a\rb", "/a\tb", "/a\x00b", "/a\x7fb", "/a\u0085b"]) {
+    for (const render of [renderLaunchdPlist, renderSystemdUnit]) {
+      for (const key of ["repoRoot", "envFile", "nodePath", "distEntry", "logFile"])
+        assert.throws(() => render({ ...renderOptions, [key]: value }));
+      assert.throws(() => render({ ...renderOptions, path: [value] }));
+    }
+  }
+  assert.equal(persistentPath(["relative", "/usr/bin", "/usr/bin", "/var/folders/x/bin", "/private/tmp/bin"]), "/usr/bin");
+});
+test("dotenv parser matches Node grammar and read-only configuration validation never creates a workspace", t => {
+  const h = fixture(t);
+  assert.deepEqual({ ...parseDotEnv("# comment\nexport A='hello world'\nB=two # comment\nC=\"three\"\n") }, { A: "hello world", B: "two", C: "three" });
+  const before = snapshot(h.root);
+  const c = loadConfig(parseDotEnv(h.envText), h.home, { readOnly: true });
+  assert.equal(c.token, token); assert.equal(fs.existsSync(c.defaultCwd), false);
+  assert.equal(snapshot(h.root), before);
+  loadConfig(parseDotEnv(h.envText), h.home); // Original default remains auto-mkdir.
+  assert.ok(fs.statSync(c.defaultCwd).isDirectory());
+});
+test("persistent Node resolution validates explicit paths, real symlinks and versions", t => {
+  const h = fixture(t);
+  assert.deepEqual(resolvePersistentNode(undefined, h.deps), { path: fs.realpathSync(h.node), persistent: true, version: "v24.18.0", supported: true });
+  const link = resolve(h.home, "fnm_multishells/session/bin/node");
+  fs.mkdirSync(dirname(link), { recursive: true }); fs.symlinkSync(h.node, link);
+  assert.equal(resolvePersistentNode(link, h.deps).path, fs.realpathSync(h.node));
+  assert.throws(() => resolvePersistentNode("relative", h.deps), /absolute/);
+  assert.equal(resolvePersistentNode(resolve(h.root, "missing"), h.deps).supported, false);
+  for (const stdout of ["v23.9.0\n", "garbage", "v24.0.0-beta", token]) {
+    h.replies.set(h.node, { code: 0, stdout });
+    assert.equal(resolvePersistentNode(h.node, h.deps).supported, false);
+  }
+  h.replies.set(h.node, { code: 1, stdout: "v24.0.0" });
+  assert.equal(resolvePersistentNode(h.node, h.deps).supported, false);
+});
+for (const alias of ["Library/Application Support/fnm", ".local/share/fnm", "custom-fnm"]) {
+  test(`transient Node resolves persistent fnm alias: ${alias}`, t => {
+    const h = fixture(t);
+    const transient = resolve(h.home, "fnm_multishells/session/bin/node");
+    fs.mkdirSync(dirname(transient), { recursive: true }); fs.writeFileSync(transient, "temporary");
+    const aliasPath = resolve(h.home, alias, "aliases/default/bin/node");
+    fs.mkdirSync(dirname(aliasPath), { recursive: true }); fs.symlinkSync(h.node, aliasPath);
+    if (alias === "custom-fnm") h.deps.env.FNM_DIR = resolve(h.home, alias);
+    assert.equal(resolvePersistentNode(transient, h.deps).path, fs.realpathSync(h.node));
+    fs.rmSync(transient); // A shell session can disappear while the parent process is still alive.
+    assert.equal(resolvePersistentNode(transient, h.deps).path, fs.realpathSync(h.node));
+  });
+}
+test("transient Node without persistent fallback warns in doctor and refuses install; old Node fails", async t => {
+  const h = fixture(t);
+  const transient = resolve(h.home, "fnm_multishells/session/bin/node");
+  fs.mkdirSync(dirname(transient), { recursive: true }); fs.writeFileSync(transient, "temporary");
+  h.replies.set(transient, { code: 0, stdout: "v24.0.0" });
+  h.deps.execPath = transient;
+  assert.equal(resolvePersistentNode(undefined, h.deps).persistent, false);
+  const doctor = await h.call("doctor"); assert.equal(doctor.exitCode, 0); assert.match(doctor.output, /\[WARN\] Node path persistence/);
+  const before = snapshot(h.root);
+  const install = await h.call("install"); assert.equal(install.exitCode, 1); assert.match(install.output, /--node/);
+  assert.equal(snapshot(h.root), before); assert.equal(h.serviceCalls().length, 1); // Doctor only.
+  h.deps.execPath = h.node; h.replies.set(h.node, { code: 0, stdout: "v22.0.0" });
+  assert.equal((await h.call("install")).exitCode, 1);
+  assert.equal((await h.call("doctor")).exitCode, 1);
+  for (const path of ["/tmp/node", "/private/tmp/node", "/home/u/.cache/node", "/var/folders/aa/node"]) assert.ok(isTransient(path));
+});
+for (const platform of ["darwin", "linux"]) {
+  test(`${platform}: healthy doctor is read-only, reports service/version/config checks and never leaks probe output`, async t => {
+    const h = fixture(t, platform);
+    fs.mkdirSync(dirname(h.target), { recursive: true }); fs.writeFileSync(h.target, "fixture unit");
+    fs.mkdirSync(resolve(h.home, ".agy-telegram-bot"));
+    fs.mkdirSync(resolve(h.home, ".config/agy-telegram-bot"), { recursive: true });
+    fs.writeFileSync(resolve(h.home, ".config/agy-telegram-bot/state.json"), "{}", { mode: 0o600 });
+    h.replies.set("agy", { code: 0, stdout: `agy 1.5.15 ${token} ${ids} ${otherSecret}` });
+    const before = snapshot(h.root), result = await h.call("doctor");
+    assert.equal(result.exitCode, 0); assert.doesNotMatch(result.output, /\[FAIL\]|\[WARN\]/);
+    for (const check of ["Node.js", "persistence", "dist/index.js", ".env permissions", "isolation", "state.json permissions", "agy executable", "User service"]) assert.ok(result.output.includes(check));
+    assert.equal(snapshot(h.root), before);
+  });
+  test(`${platform}: install writes only user service config, correct modes and exact service command sequence`, async t => {
+    const h = fixture(t, platform);
+    const result = await h.call("install"); assert.equal(result.exitCode, 0, result.output);
+    assert.equal(fs.statSync(h.target).mode & 0o777, 0o644);
+    const content = fs.readFileSync(h.target, "utf8");
+    for (const secret of [token, ids, otherSecret]) assert.ok(!content.includes(secret));
+    assert.ok(content.includes("--env-file=")); assert.doesNotMatch(content, /fnm_multishells|\/tmp\/transient/);
+    assert.equal(fs.existsSync(resolve(h.home, ".agy-telegram-bot")), false);
+    assert.deepEqual(h.serviceCalls(), platform === "darwin" ? [
+      ["launchctl", "bootout", "gui/501/" + h.label], ["launchctl", "bootstrap", "gui/501", h.target], ["launchctl", "kickstart", "-k", "gui/501/" + h.label],
+    ] : [["systemctl", "--user", "daemon-reload"], ["systemctl", "--user", "enable", "--now", "agy-telegram-bot.service"]]);
+    assert.equal(fs.readFileSync(h.envFile, "utf8"), h.envText);
+  });
+  test(`${platform}: uninstall preserves env/state/logs; restart/status/logs have exact argv and suppress arbitrary text`, async t => {
+    const h = fixture(t, platform);
+    fs.mkdirSync(dirname(h.target), { recursive: true }); fs.writeFileSync(h.target, "fixture");
+    fs.mkdirSync(dirname(h.logFile), { recursive: true });
+    fs.writeFileSync(h.logFile, `{"event":"started","pid":42,"token":"${token}"}\n${ids}\n${otherSecret}\n`);
+    const state = resolve(h.home, "state.json"); fs.writeFileSync(state, "{}");
+    assert.equal((await h.call("restart")).exitCode, 0);
+    const status = await h.call("status"); assert.equal(status.exitCode, 0);
+    assert.match(status.output, platform === "darwin" ? /PID=42 LastExitStatus=0/ : /State=active/);
+    const logs = await h.call("logs", "--lines", "3"); assert.equal(logs.exitCode, 0);
+    assert.match(logs.output, /"event":"started"/); assert.match(logs.output, /suppressed/);
+    assert.equal((await h.call("uninstall")).exitCode, 0);
+    assert.equal(fs.existsSync(h.target), false);
+    assert.equal(fs.readFileSync(h.envFile, "utf8"), h.envText);
+    assert.ok(fs.existsSync(state)); assert.ok(fs.existsSync(h.logFile));
+    assert.deepEqual(h.serviceCalls(), platform === "darwin" ? [
+      ["launchctl", "kickstart", "-k", "gui/501/" + h.label], ["launchctl", "list", h.label], ["launchctl", "bootout", "gui/501/" + h.label],
+    ] : [["systemctl", "--user", "restart", "agy-telegram-bot.service"], ["systemctl", "--user", "status", "agy-telegram-bot.service", "--no-pager"],
+      ["journalctl", "--user", "-u", "agy-telegram-bot.service", "-n", "3", "--no-pager"],
+      ["systemctl", "--user", "disable", "--now", "agy-telegram-bot.service"], ["systemctl", "--user", "daemon-reload"]]);
+  });
+  test(`${platform}: every --dry-run is filesystem-identical and never calls service managers, journal or agy`, async t => {
+    const h = fixture(t, platform);
+    fs.mkdirSync(dirname(h.target), { recursive: true }); fs.writeFileSync(h.target, "existing service");
+    const before = snapshot(h.root);
+    for (const method of ["mkdirSync", "writeFileSync", "chmodSync", "rmSync"] as const)
+      h.deps.fs[method] = () => assert.fail("dry-run attempted a filesystem mutation");
+    for (const command of ["doctor", "install", "uninstall", "restart", "status", "logs"]) {
+      const result = await h.call(command, "--dry-run"); assert.equal(result.exitCode, 0, result.output);
+      if (command === "install") assert.match(result.output, /Write \(0644\)/);
+      assert.equal(snapshot(h.root), before, command);
+    }
+    assert.deepEqual(h.serviceCalls(), []);
+    assert.ok(h.calls.every(c => c.binary === h.node && c.args.join() === "--version")); // Read-only version probes only.
+  });
+  test(`${platform}: custom label, env, node and log paths; .service suffix is not doubled`, async t => {
+    const h = fixture(t, platform), envFile = resolve(h.repo, "alternate env");
+    fs.renameSync(h.envFile, envFile);
+    const result = await h.call("install", "--label", "custom.bot.service", "--node", h.node, "--env-file", envFile, "--log-file", resolve(h.home, "custom logs/bot.log"));
+    assert.equal(result.exitCode, 0, result.output);
+    const target = resolve(h.home, platform === "darwin" ? "Library/LaunchAgents/custom.bot.service.plist" : ".config/systemd/user/custom.bot.service");
+    assert.ok(fs.existsSync(target)); assert.ok(fs.readFileSync(target, "utf8").includes(envFile));
+  });
+}
+for (const scenario of ["missing env", "missing build", "invalid config", "wide env", "wide state", "agy missing", "agy old", "isolation", "symlink isolation"]) {
+  test(`doctor: ${scenario}, no secret or error leakage`, async t => {
+    const h = fixture(t);
+    if (scenario === "missing env") fs.rmSync(h.envFile);
+    if (scenario === "missing build") fs.rmSync(resolve(h.repo, "dist/index.js"));
+    if (scenario === "invalid config") fs.appendFileSync(h.envFile, "BOT_LOCALE=invalid\n");
+    if (scenario === "wide env") fs.chmodSync(h.envFile, 0o644);
+    if (scenario === "wide state") {
+      fs.mkdirSync(resolve(h.home, ".config/agy-telegram-bot"), { recursive: true });
+      const state = resolve(h.home, ".config/agy-telegram-bot/state.json"); fs.writeFileSync(state, "{}"); fs.chmodSync(state, 0o644);
+    }
+    if (scenario === "agy missing") h.replies.set("agy", { code: 1, stdout: `${token}\n${ids}` });
+    if (scenario === "agy old") h.replies.set("agy", { code: 0, stdout: "agy 1.5.14 " + token });
+    if (scenario === "isolation") fs.appendFileSync(h.envFile, "STATE_FILE=~/.agy-telegram-bot/state.json\n");
+    if (scenario === "symlink isolation") {
+      fs.mkdirSync(resolve(h.home, ".agy-telegram-bot")); fs.writeFileSync(resolve(h.home, ".agy-telegram-bot/state.json"), "{}");
+      fs.symlinkSync(resolve(h.home, ".agy-telegram-bot/state.json"), resolve(h.home, "alias.json"));
+      fs.appendFileSync(h.envFile, "STATE_FILE=~/alias.json\n");
+    }
+    const before = snapshot(h.root), result = await h.call("doctor");
+    const warnOnly = scenario.startsWith("wide"); assert.equal(result.exitCode, warnOnly ? 0 : 1, result.output);
+    assert.match(result.output, warnOnly ? /\[WARN\].*chmod 600/ : /\[FAIL\]/);
+    assert.equal(snapshot(h.root), before);
+  });
+}
+test("install preflight rejects missing env/build, invalid config and symlink target without writes or service commands", async t => {
+  for (const scenario of ["env", "build", "config", "symlink"]) {
+    const h = fixture(t);
+    if (scenario === "env") fs.rmSync(h.envFile);
+    if (scenario === "build") fs.rmSync(resolve(h.repo, "dist/index.js"));
+    if (scenario === "config") fs.appendFileSync(h.envFile, "BOT_LOCALE=invalid\n");
+    if (scenario === "symlink") { fs.mkdirSync(dirname(h.target), { recursive: true }); fs.symlinkSync(h.envFile, h.target); }
+    const before = snapshot(h.root);
+    assert.equal((await h.call("install")).exitCode, 1);
+    assert.deepEqual(h.serviceCalls(), []); assert.equal(snapshot(h.root), before);
+  }
+});
+test("CLI accepts one package-manager separator immediately after the command, without relaxing validation", () => {
+  assert.deepEqual(parseArgs(["doctor", "--", "--label", "com.example.bot"]),
+    parseArgs(["doctor", "--label", "com.example.bot"]));
+  for (const command of ["doctor", "install", "uninstall", "restart", "status", "logs"]) {
+    assert.deepEqual(parseArgs([command, "--"]), parseArgs([command]));
+    assert.deepEqual(parseArgs([command, "--", "--dry-run"]), parseArgs([command, "--dry-run"]));
+  }
+  for (const args of [
+    ["doctor", "--", "--oops"],
+    ["doctor", "--", "--", "--label", "com.example.bot"],
+    ["doctor", "--label", "com.example.bot", "--"],
+  ]) assert.throws(() => parseArgs(args), /Unknown option/);
+  for (const args of [
+    ["doctor", "--", "--label", "com.example.bot", "--label", "another.bot"],
+    ["doctor", "--", "--dry-run", "--dry-run"],
+  ]) assert.throws(() => parseArgs(args), /Duplicate option/);
+});
+test("package scripts expose service:doctor without shadowing pnpm's built-in doctor", () => {
+  const pkg = JSON.parse(fs.readFileSync(resolve("package.json"), "utf8"));
+  assert.equal(pkg.scripts["service:doctor"], "node --import tsx src/ops/service.ts doctor");
+  assert.equal(Object.hasOwn(pkg.scripts, "doctor"), false);
+});
+test("CLI boundaries: unknown commands/options, missing/duplicate values, lines bounds and unsupported platform", async t => {
+  const h = fixture(t);
+  for (const args of [[], ["bad"], ["status", "--oops"], ["logs", "--lines"], ["logs", "--lines", "0"],
+    ["logs", "--lines", "1001"], ["logs", "--lines", "1.5"], ["logs", "--lines", "NaN"], ["logs", "--lines", "1e2"],
+    ["install", "--node", "relative"], ["install", "--env-file", ""], ["status", "--dry-run", "--dry-run"], ["install", "--label", token]]) {
+    const result = await h.call(...args); assert.equal(result.exitCode, 1); assert.match(result.output, /\[FAIL\]/);
+  }
+  assert.equal(parseArgs(["logs"]).lines, 50);
+  assert.equal(parseArgs(["logs", "--lines", "1"]).lines, 1);
+  assert.equal(parseArgs(["logs", "--lines", "1000"]).lines, 1000);
+  h.deps.platform = "win32";
+  const result = await h.call("doctor"); assert.equal(result.exitCode, 1); assert.match(result.output, /Unsupported platform/);
+  assert.equal(h.calls.length, 0);
+});
+test("fail-closed outputs handle injected exceptions, failed commands and unknown logs without arbitrary secrets", async t => {
+  const h = fixture(t);
+  h.deps.run = () => { throw new Error(`${token} ${ids} ${otherSecret}`); };
+  for (const command of ["doctor", "install", "restart", "status"]) assert.equal((await h.call(command)).exitCode, 1);
+  assert.match((await h.call("logs")).output, /does not exist/);
+  const text = safeLogs(`{"event":"started","time":"${token}","extra":"${ids}"}\n{"event":"${otherSecret}"}\n${token}`, 3);
+  for (const secret of [token, ids, otherSecret]) assert.ok(!text.includes(secret));
+  assert.equal(safeLogs('{"event":"started"}\n{"event":"stopped"}\n', 1), '{"event":"stopped"}');
+  assert.deepEqual(childEnvironment({ PATH: "/usr/bin", TELEGRAM_BOT_TOKEN: token, TELEGRAM_ALLOWED_USER_IDS: ids, CUSTOM_SECRET: otherSecret }), { PATH: "/usr/bin" });
+});
+test("service failures return 1 with no raw text; bootout absence is tolerated; unsafe dry-run paths are rejected", async t => {
+  const h = fixture(t);
+  const original = h.deps.run;
+  h.deps.run = (binary, args, env) => args[0] === "bootout" ? { code: 113, stdout: token } : original(binary, args, env);
+  assert.equal((await h.call("install")).exitCode, 0);
+  h.replies.set("launchctl", { code: 5, stdout: token + ids });
+  assert.equal((await h.call("status")).exitCode, 1);
+  assert.equal((await h.call("restart")).exitCode, 1);
+  const result = await h.call("install", "--dry-run", "--log-file", resolve(h.home, token));
+  assert.equal(result.exitCode, 1);
+  const linux = fixture(t, "linux"); linux.replies.set("journalctl", { code: 1, stdout: otherSecret });
+  assert.equal((await linux.call("logs")).exitCode, 1);
+});
+test("dotenv-only credentials are scrubbed from structured numeric fields and never persisted in dry-runs", async t => {
+  const h = fixture(t);
+  h.deps.env = { HOME: h.home, PATH: "/usr/bin:/bin" };
+  fs.mkdirSync(dirname(h.logFile), { recursive: true });
+  fs.writeFileSync(h.logFile, JSON.stringify({ event: "started", pid: Number(ids.split(",")[0]), secret: token, extra: otherSecret }));
+  assert.equal((await h.call("logs")).exitCode, 0);
+  const before = snapshot(h.root);
+  assert.equal((await h.call("install", "--dry-run", "--log-file", resolve(h.home, otherSecret))).exitCode, 1);
+  assert.equal(snapshot(h.root), before);
+  assert.equal(h.serviceCalls().length, 0);
+});
+test("existing service file mode is normalized; failed installation stops after the failing manager command", async t => {
+  const h = fixture(t, "linux");
+  fs.mkdirSync(dirname(h.target), { recursive: true }); fs.writeFileSync(h.target, "old", { mode: 0o600 });
+  h.replies.set("systemctl", { code: 1, stdout: `${token} ${otherSecret}` });
+  assert.equal((await h.call("install")).exitCode, 1);
+  assert.equal(fs.statSync(h.target).mode & 0o777, 0o644);
+  assert.deepEqual(h.serviceCalls(), [["systemctl", "--user", "daemon-reload"]]);
+});
+test("explicit Node wins over execPath and missing service status is nonzero without leaking raw output", async t => {
+  const h = fixture(t);
+  h.deps.execPath = resolve(h.home, "missing-node");
+  assert.equal((await h.call("install", "--node", h.node, "--dry-run")).exitCode, 0);
+  h.replies.set("launchctl", { code: 113, stdout: `${token} ${ids}` });
+  const status = await h.call("status");
+  assert.equal(status.exitCode, 1); assert.match(status.output, /not installed/);
+});
+test("relative configuration paths are validated against the daemon working directory, not the caller cwd", async t => {
+  const h = fixture(t);
+  h.deps.cwd = h.home;
+  fs.appendFileSync(h.envFile, `DEFAULT_CWD=workspace\nALLOWED_CWD_ROOTS=${h.repo}\nSTATE_FILE=state/state.json\nAGY_BINARY=./bin/agy\n`);
+  h.replies.set(resolve(h.repo, "bin/agy"), { code: 0, stdout: "agy 1.5.15" });
+  const before = snapshot(h.root);
+  assert.equal((await h.call("doctor")).exitCode, 0);
+  assert.ok(h.calls.some(c => c.binary === resolve(h.repo, "bin/agy")));
+  assert.equal(snapshot(h.root), before);
+});

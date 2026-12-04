@@ -1,0 +1,390 @@
+import * as fs from "node:fs";
+import { execFileSync } from "node:child_process";
+import { homedir } from "node:os";
+import { dirname, isAbsolute, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { parseEnv } from "node:util";
+import { loadConfig, type Config } from "../config.js";
+import { checkAgyVersion } from "../index.js";
+
+const commands = ["doctor", "install", "uninstall", "restart", "status", "logs"] as const;
+type Command = typeof commands[number];
+export interface Options {
+  command: Command; label?: string; node?: string; envFile?: string; logFile?: string;
+  lines: number; dryRun: boolean;
+}
+class OpsError extends Error {}
+function fail(message: string): never { throw new OpsError(message); }
+function clean(value: string): string {
+  if (/[\x00-\x1f\x7f-\x9f\u2028\u2029]/u.test(value)) fail("Paths and arguments must not contain control characters.");
+  return value;
+}
+export function validateLabel(label: string): string {
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(label)) fail("Invalid --label: use 1–128 letters, digits, dots, underscores or hyphens; start with a letter or digit.");
+  return label;
+}
+export function parseArgs(args: string[]): Options {
+  const command = args[0] as Command;
+  if (!commands.includes(command)) fail("Expected command: doctor, install, uninstall, restart, status or logs.");
+  const options: Options = { command, lines: 50, dryRun: false };
+  const seen = new Set<string>();
+  for (let i = args[1] === "--" ? 2 : 1; i < args.length; i++) {
+    const flag = args[i]!;
+    if (seen.has(flag)) fail("Duplicate option.");
+    seen.add(flag);
+    if (flag === "--dry-run") { options.dryRun = true; continue; }
+    if (!["--label", "--node", "--env-file", "--log-file", "--lines"].includes(flag)) fail("Unknown option.");
+    const value = args[++i];
+    if (value === undefined || value.startsWith("--")) fail("Missing option value.");
+    clean(value);
+    switch (flag) {
+      case "--label": options.label = validateLabel(value); break;
+      case "--node":
+        if (!isAbsolute(value)) fail("--node must be an absolute path.");
+        options.node = value; break;
+      case "--env-file": case "--log-file":
+        if (!value) fail("File paths must not be empty.");
+        if (flag === "--env-file") options.envFile = value; else options.logFile = value;
+        break;
+      case "--lines":
+        if (!/^\d+$/.test(value) || Number(value) < 1 || Number(value) > 1000) fail("--lines must be an integer from 1 to 1000.");
+        options.lines = Number(value); break;
+    }
+  }
+  return options;
+}
+export function isTransient(path: string): boolean {
+  return /(?:^|\/)(?:fnm_multishells|\.cache|tmp)(?:\/|$)|\/var\/folders(?:\/|$)/.test(path);
+}
+export interface CommandResult { code: number; stdout: string }
+export type Runner = (binary: string, args: string[], env: NodeJS.ProcessEnv) => CommandResult;
+export interface Dependencies {
+  platform: string; home: string; repoRoot: string; cwd: string; execPath: string; uid: number;
+  env: NodeJS.ProcessEnv;
+  fs: Pick<typeof fs, "existsSync" | "readFileSync" | "statSync" | "realpathSync" | "mkdirSync" | "writeFileSync" | "chmodSync" | "rmSync" | "lstatSync">;
+  run: Runner;
+}
+const execute: Runner = (binary, args, env) => {
+  try {
+    return { code: 0, stdout: execFileSync(binary, args, {
+      env, encoding: "utf8", timeout: 10000, maxBuffer: 1024 * 1024, stdio: ["ignore", "pipe", "pipe"],
+    }) };
+  } catch (error) {
+    // Never propagate Error.message, stderr or command text: they may contain credentials.
+    const result = error as { status?: number; stdout?: unknown };
+    return { code: result.status || 1, stdout: typeof result.stdout === "string" ? result.stdout : "" };
+  }
+};
+export function createDependencies(overrides: Partial<Dependencies> = {}): Dependencies {
+  return {
+    platform: process.platform, home: homedir(), repoRoot: fileURLToPath(new URL("../../", import.meta.url)),
+    cwd: process.cwd(), execPath: process.execPath, uid: process.getuid?.() ?? 0,
+    env: process.env, fs, run: execute, ...overrides,
+  };
+}
+const sensitiveKey = /token|secret|password|passwd|api[_-]?key|authorization|credential|private[_-]?key|telegram_allowed_user_ids/i;
+export function childEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  // Allowlist instead of copying process.env: no dotenv values or NODE_OPTIONS reach probes.
+  const result: NodeJS.ProcessEnv = {};
+  for (const key of ["HOME", "PATH", "USER", "LOGNAME", "LANG", "LC_ALL", "TMPDIR", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"])
+    if (env[key] !== undefined) result[key] = env[key];
+  return result;
+}
+export interface NodeResolution { path: string; persistent: boolean; version: string; supported: boolean }
+export function resolvePersistentNode(explicit: string | undefined, deps: Dependencies): NodeResolution {
+  const requested = explicit ?? deps.execPath;
+  if (!isAbsolute(clean(requested))) fail("Node must have an absolute path.");
+  let path = requested, located = false;
+  try { path = String(deps.fs.realpathSync(requested)); located = true; }
+  catch { /* A vanished transient shell link may still have a persistent fnm alias. */ }
+  if (isTransient(path)) {
+    const roots = [deps.env.FNM_DIR, resolve(deps.home, "Library/Application Support/fnm"), resolve(deps.home, ".local/share/fnm")];
+    for (const root of roots) {
+      if (!root || !isAbsolute(root)) continue;
+      try {
+        const candidate = String(deps.fs.realpathSync(resolve(root, "aliases/default/bin/node")));
+        if (!isTransient(candidate)) { path = candidate; located = true; break; }
+      } catch { /* Missing aliases are normal on non-fnm installations. */ }
+    }
+  }
+  if (!located) return { path, persistent: false, version: "", supported: false };
+  clean(path);
+  const result = deps.run(path, ["--version"], childEnvironment(deps.env));
+  const match = /^v(\d+)\.(\d+)\.(\d+)\s*$/.exec(result.stdout);
+  return { path, persistent: !isTransient(path), version: match ? match[0].trim() : "",
+    supported: result.code === 0 && !!match && Number(match[1]) >= 24 };
+}
+export interface RenderOptions {
+  label: string; nodePath: string; envFile: string; distEntry: string; repoRoot: string;
+  logFile: string; path: string[];
+}
+export function persistentPath(paths: string[]): string {
+  return [...new Set(paths.filter(p => isAbsolute(p) && !isTransient(p)).map(clean))].join(":");
+}
+function validateRender(o: RenderOptions): void {
+  validateLabel(o.label);
+  for (const path of [o.nodePath, o.envFile, o.distEntry, o.repoRoot, o.logFile]) {
+    if (!isAbsolute(clean(path))) fail("Service paths must be absolute.");
+  }
+  for (const path of o.path) clean(path);
+}
+function xml(value: string): string {
+  return clean(value).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&apos;" })[c]!);
+}
+export function renderLaunchdPlist(o: RenderOptions): string {
+  validateRender(o);
+  const entry = (key: string, value: string) => `  <key>${key}</key><string>${xml(value)}</string>`;
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+${entry("Label", o.label)}
+  <key>ProgramArguments</key>
+  <array>
+${[o.nodePath, "--env-file=" + o.envFile, o.distEntry].map(s => `    <string>${xml(s)}</string>`).join("\n")}
+  </array>
+${entry("WorkingDirectory", o.repoRoot)}
+  <key>EnvironmentVariables</key>
+  <dict><key>PATH</key><string>${xml(persistentPath(o.path))}</string></dict>
+${entry("StandardOutPath", o.logFile)}
+${entry("StandardErrorPath", o.logFile)}
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <key>ExitTimeOut</key><integer>15</integer>
+</dict>
+</plist>
+`;
+}
+function systemdQuote(value: string, exec = false): string {
+  // % specifiers apply to all these directives; $ expansion applies only to ExecStart.
+  let escaped = clean(value).replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/%/g, "%%");
+  if (exec) escaped = escaped.replace(/\$/g, "$$$$");
+  return '"' + escaped + '"';
+}
+export function renderSystemdUnit(o: RenderOptions): string {
+  validateRender(o);
+  return `[Unit]
+Description=AGY Telegram Bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=${systemdQuote(o.repoRoot)}
+ExecStart=${[o.nodePath, "--env-file=" + o.envFile, o.distEntry].map(s => systemdQuote(s, true)).join(" ")}
+Environment=${systemdQuote("PATH=" + persistentPath(o.path))}
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=15
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target
+`;
+}
+export function parseDotEnv(text: string): NodeJS.ProcessEnv {
+  // Node's own offline dotenv grammar also supports export, quotes and inline comments.
+  return parseEnv(text);
+}
+const logEvents = new Set(["unauthorized_blocked", "outbound_file_blocked", "backend_reset", "telegram_error",
+  "startup_failed", "started", "stopped", "state_invalid", "stall_detected", "stall_recovery"]);
+export function safeLogs(raw: string, lines: number): string {
+  return raw.trimEnd().split("\n").slice(-lines).map(line => {
+    try {
+      // Journal's short format prefixes the JSON; never return that prefix or unknown fields.
+      const record = JSON.parse(line.slice(line.indexOf("{"))) as Record<string, unknown>;
+      if (typeof record.event !== "string" || !logEvents.has(record.event)) return "[log entry suppressed]";
+      const safe: Record<string, unknown> = { event: record.event };
+      if (typeof record.time === "string" && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(record.time)) safe.time = record.time;
+      for (const key of ["pid", "count", "attempt"])
+        if (Number.isSafeInteger(record[key]) && Number(record[key]) >= 0) safe[key] = record[key];
+      return JSON.stringify(safe);
+    } catch { return "[log entry suppressed]"; }
+  }).join("\n");
+}
+function statusSummary(platform: string, result: CommandResult): string {
+  if (platform === "darwin") {
+    const number = (key: string) => new RegExp(`"?${key}"?\\s*=\\s*(-?\\d+)\\s*;?(?:\\s|$)`).exec(result.stdout)?.[1] ?? "unknown";
+    return `PID=${number("PID")} LastExitStatus=${number("LastExitStatus")}`;
+  }
+  const active = /\bActive:\s+(active|inactive|failed|activating|deactivating|reloading)\b/.exec(result.stdout)?.[1];
+  return `State=${active ?? "unknown"}`;
+}
+export interface ServiceResult { exitCode: number; output: string }
+export async function runService(args: string[], deps = createDependencies()): Promise<ServiceResult> {
+  const output: string[] = [];
+  const secrets = new Set<string>();
+  const remember = (env: NodeJS.ProcessEnv) => {
+    for (const [key, value] of Object.entries(env)) {
+      if (value && sensitiveKey.test(key)) {
+        secrets.add(value);
+        if (key === "TELEGRAM_ALLOWED_USER_IDS") for (const id of value.split(",")) if (id.trim()) secrets.add(id.trim());
+      }
+    }
+  };
+  remember(deps.env);
+  let exitCode = 0;
+  try {
+    const o = parseArgs(args);
+    if (!["darwin", "linux"].includes(deps.platform)) fail("Unsupported platform: only macOS (launchd) and Linux (systemd --user) are supported.");
+    const mac = deps.platform === "darwin";
+    const label = validateLabel(o.label ?? (mac ? "com.agy-telegram-bot.service" : "agy-telegram-bot"));
+    const unit = label.endsWith(".service") ? label : label + ".service";
+    const expand = (p: string) => resolve(deps.cwd, p === "~" ? deps.home : p.startsWith("~/") ? resolve(deps.home, p.slice(2)) : p);
+    const envFile = expand(o.envFile ?? resolve(deps.repoRoot, ".env"));
+    const logFile = expand(o.logFile ?? resolve(deps.home, "Library/Logs", label + ".log"));
+    const target = mac ? resolve(deps.home, "Library/LaunchAgents", label + ".plist")
+      : resolve(deps.home, ".config/systemd/user", unit);
+    const domain = `gui/${deps.uid}`, service = domain + "/" + label;
+    let parsed: NodeJS.ProcessEnv | undefined;
+    try { parsed = parseDotEnv(deps.fs.readFileSync(envFile, "utf8")); remember(parsed); } catch { /* Report below without raw errors. */ }
+    const noSecrets = (values: string[]) => {
+      if (values.some(value => [...secrets].some(secret => value.includes(secret)))) fail("A path or argument overlaps sensitive configuration; refusing to display or persist it.");
+    };
+    for (const value of [envFile, logFile, target, deps.repoRoot]) clean(value);
+    noSecrets([label, envFile, logFile, target, deps.repoRoot, o.node ?? deps.execPath]);
+    const childEnv = childEnvironment(deps.env);
+    const call = (binary: string, argv: string[]) => deps.run(binary, argv, childEnv);
+    const plan = (binary: string, argv: string[], ignoreFailure = false) => {
+      noSecrets([binary, ...argv]);
+      if (o.dryRun) { output.push(`Run: ${JSON.stringify([binary, ...argv])}`); return; }
+      const result = call(binary, argv);
+      if (result.code !== 0 && !ignoreFailure) fail("Service command failed; check the user service manager/session (raw output suppressed).");
+    };
+    const statusCommand: [string, string[]] = mac ? ["launchctl", ["list", label]]
+      : ["systemctl", ["--user", "status", unit, "--no-pager"]];
+    const config = (): Config => {
+      if (!parsed) fail(".env is missing or unreadable.");
+      try {
+        // The daemon runs in repoRoot, regardless of the invoking terminal's cwd.
+        const env = { ...parsed };
+        const configPath = (p: string) => p === "~" || p.startsWith("~/") ? p : resolve(deps.repoRoot, p);
+        for (const key of ["DEFAULT_CWD", "STATE_FILE"]) if (env[key]) env[key] = configPath(env[key]);
+        if (env.ALLOWED_CWD_ROOTS?.trim()) env.ALLOWED_CWD_ROOTS = env.ALLOWED_CWD_ROOTS.split(",").map(p => configPath(p.trim())).join(",");
+        return loadConfig(env, deps.home, { readOnly: true });
+      } catch { return fail("Configuration or STATE_FILE / DEFAULT_CWD isolation invalid (values suppressed)."); }
+    };
+    const distEntry = resolve(deps.repoRoot, "dist/index.js");
+    const isFile = (path: string) => { try { return deps.fs.statSync(path).isFile(); } catch { return false; } };
+    const report = (level: "OK" | "WARN" | "FAIL", message: string) => {
+      output.push(`[${level}] ${message}`); if (level === "FAIL") exitCode = 1;
+    };
+    if (o.command === "doctor") {
+      try {
+        const node = resolvePersistentNode(o.node, deps);
+        report(node.supported ? "OK" : "FAIL", "Node.js >= 24 executable/version check");
+        report(node.persistent ? "OK" : "WARN", "Node path persistence" + (node.persistent ? "" : "; use --node /path/to/persistent/node before install"));
+      } catch { report("FAIL", "Node executable check failed"); }
+      report(isFile(distEntry) ? "OK" : "FAIL", "Build artifact dist/index.js (run pnpm build if missing)");
+      report(parsed ? "OK" : "FAIL", ".env readable");
+      if (parsed) report((deps.fs.statSync(envFile).mode & 0o077) ? "WARN" : "OK", ".env permissions; recommended chmod 600");
+      let c: Config | undefined;
+      try { c = config(); report("OK", "Configuration and STATE_FILE / DEFAULT_CWD isolation"); }
+      catch { report("FAIL", "Configuration or STATE_FILE / DEFAULT_CWD isolation invalid (values suppressed)"); }
+      if (c) {
+        if (!deps.fs.existsSync(c.defaultCwd)) report("WARN", "DEFAULT_CWD will be created when the bot starts");
+        if (deps.fs.existsSync(c.stateFile)) report((deps.fs.statSync(c.stateFile).mode & 0o077) ? "WARN" : "OK", "state.json permissions; recommended chmod 600");
+        else report("OK", "state.json not yet created");
+      }
+      if (o.dryRun) output.push("Check: agy --version (deferred in doctor dry-run)");
+      else {
+        try {
+          await checkAgyVersion(c?.agyBinary ?? "agy", async binary => {
+            clean(binary);
+            const executable = binary.includes("/") ? resolve(deps.repoRoot, binary) : binary;
+            const result = call(executable, ["--version"]);
+            if (result.code !== 0) throw new Error();
+            return result.stdout;
+          });
+          report("OK", "agy executable/version >= 1.5.15");
+        } catch { report("FAIL", "agy unavailable or version < 1.5.15"); }
+      }
+      report(isFile(target) ? "OK" : "WARN", "User service configuration " + (isFile(target) ? "exists" : "not installed"));
+      if (o.dryRun) plan(...statusCommand);
+      else {
+        const result = call(...statusCommand);
+        report(result.code === 0 ? "OK" : "WARN", "User service " + statusSummary(deps.platform, result));
+      }
+    } else if (o.command === "install") {
+      const node = resolvePersistentNode(o.node, deps);
+      if (!node.supported) fail("Node executable must be version >= 24.");
+      if (!node.persistent) fail("Node path is transient; use --node /path/to/persistent/node.");
+      if (!isFile(distEntry)) fail("Missing dist/index.js; run pnpm build first.");
+      config();
+      const paths = [dirname(node.path), resolve(deps.home, ".local/bin"), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin",
+        ...(deps.env.PATH ?? "").split(":")].filter(p => isAbsolute(p) && !isTransient(p)).map(p => {
+          try { return String(deps.fs.realpathSync(p)); } catch { return p; }
+        });
+      const render = { label, nodePath: node.path, envFile, distEntry, repoRoot: deps.repoRoot, logFile, path: paths };
+      noSecrets([node.path, distEntry, ...paths]);
+      const content = mac ? renderLaunchdPlist(render) : renderSystemdUnit(render);
+      if (o.dryRun) output.push(`Write (0644): ${target}\n${content}`);
+      else {
+        // Refuse symlinks rather than overwrite an unrelated file through a service-file alias.
+        try { if (deps.fs.lstatSync(target).isSymbolicLink()) fail("Refusing a symlink service configuration."); }
+        catch (error) { if (error instanceof OpsError || (error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+        deps.fs.mkdirSync(dirname(target), { recursive: true });
+        if (mac) deps.fs.mkdirSync(dirname(logFile), { recursive: true });
+        deps.fs.writeFileSync(target, content, { mode: 0o644 });
+        deps.fs.chmodSync(target, 0o644);
+      }
+      if (mac) {
+        plan("launchctl", ["bootout", service], true);
+        plan("launchctl", ["bootstrap", domain, target]);
+        plan("launchctl", ["kickstart", "-k", service]);
+      } else {
+        plan("systemctl", ["--user", "daemon-reload"]);
+        plan("systemctl", ["--user", "enable", "--now", unit]);
+      }
+      output.push("[OK] Install " + (o.dryRun ? "plan only" : "completed"));
+    } else if (o.command === "uninstall") {
+      if (mac) plan("launchctl", ["bootout", service], true);
+      else plan("systemctl", ["--user", "disable", "--now", unit]);
+      if (o.dryRun) output.push(`Remove: ${target} (keep .env, state.json and logs)`);
+      else deps.fs.rmSync(target, { force: true });
+      if (!mac) plan("systemctl", ["--user", "daemon-reload"]);
+      output.push("[OK] Uninstall " + (o.dryRun ? "plan only" : "completed; .env, state.json and logs retained"));
+    } else if (o.command === "restart") {
+      if (mac) plan("launchctl", ["kickstart", "-k", service]);
+      else plan("systemctl", ["--user", "restart", unit]);
+      output.push("[OK] Restart " + (o.dryRun ? "plan only" : "requested"));
+    } else if (o.command === "status") {
+      report(isFile(target) ? "OK" : "WARN", "User service configuration " + (isFile(target) ? "exists" : "not installed"));
+      if (o.dryRun) plan(...statusCommand);
+      else {
+        const result = call(...statusCommand);
+        report(result.code === 0 ? "OK" : "FAIL", "User service " + statusSummary(deps.platform, result));
+      }
+    } else {
+      if (mac) {
+        if (o.dryRun) output.push(`Read last ${o.lines} lines: ${logFile}`);
+        else if (!isFile(logFile)) output.push("[WARN] Log file does not exist yet; check service status.");
+        else output.push(safeLogs(deps.fs.readFileSync(logFile, "utf8"), o.lines));
+      } else {
+        const argv = ["--user", "-u", unit, "-n", String(o.lines), "--no-pager"];
+        if (o.dryRun) plan("journalctl", argv);
+        else {
+          const result = call("journalctl", argv);
+          if (result.code !== 0) fail("Journal unavailable; check the user session (raw output suppressed).");
+          output.push(safeLogs(result.stdout, o.lines));
+        }
+      }
+    }
+  } catch (error) {
+    exitCode = 1;
+    output.push("[FAIL] " + (error instanceof OpsError ? error.message : "Operation failed (details suppressed to protect credentials)."));
+  }
+  let text = output.join("\n");
+  // Defense in depth, including numerals in status/log summaries and escaped dry-run paths.
+  for (const secret of [...secrets].sort((a, b) => b.length - a.length))
+    for (const form of new Set([secret, JSON.stringify(secret).slice(1, -1), secret.replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&apos;" })[c]!)]))
+      text = text.split(form).join("[redacted]");
+  return { exitCode, output: text };
+}
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  void runService(process.argv.slice(2)).then(result => {
+    console.log(result.output); process.exitCode = result.exitCode;
+  }).catch(() => { console.error("[FAIL] Operation failed (details suppressed)."); process.exitCode = 1; });
+}

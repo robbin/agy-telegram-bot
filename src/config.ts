@@ -51,7 +51,7 @@ export interface Config {
   cancelTimeoutMs: number; startupTimeoutMs: number; quietNoticeMs: number;
   stallRecoveryEnabled: boolean; stallTimeoutMs: number; stallMaxRetries: number;
 }
-export function loadConfig(env: NodeJS.ProcessEnv = process.env, home = homedir()): Config {
+export function loadConfig(env: NodeJS.ProcessEnv = process.env, home = homedir(), options: { readOnly?: boolean } = {}): Config {
   const parsed = envSchema.safeParse(env);
   if (!parsed.success) throw new Error("环境配置无效，请检查必填项及数值（不输出配置值）");
   const e = parsed.data;
@@ -64,9 +64,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, home = homedir(
   // Check isolation before any mkdir, including a state-file symlink.
   if (within(canonicalPath(stateFile), canonicalPath(defaultCwd))) throw new UiError(UiErrorCode.CwdContainsState);
   if (!roots.some(r => within(canonicalPath(defaultCwd), r))) throw new Error("默认目录不在允许范围内");
-  mkdirSync(defaultCwd, { recursive: true, mode: 0o700 });
+  if (!options.readOnly) mkdirSync(defaultCwd, { recursive: true, mode: 0o700 });
   return { messageBatchMs: e.MESSAGE_BATCH_MS, albumDebounceMs: e.ALBUM_DEBOUNCE_MS, locale: e.BOT_LOCALE, token: e.TELEGRAM_BOT_TOKEN, allowedIds: new Set(ids),
-    defaultCwd: validateCwd(defaultCwd, roots, stateFile, home), stateFile,
+    defaultCwd: options.readOnly && !existsSync(defaultCwd)
+      ? canonicalPath(defaultCwd) : validateCwd(defaultCwd, roots, stateFile, home), stateFile,
     allowedCwdRoots: roots, agyBinary: e.AGY_BINARY,
     processPerSession: e.AGY_PROCESS_PER_SESSION === "true", cancelTimeoutMs: e.CANCEL_TIMEOUT_MS,
     startupTimeoutMs: e.STARTUP_TIMEOUT_MS, quietNoticeMs: e.QUIET_NOTICE_MS,

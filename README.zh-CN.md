@@ -160,7 +160,43 @@ pnpm start
 
 ## 后台常驻部署
 
-### macOS（`launchd`）
+### 部署与运维 CLI
+
+先配置 `.env`（`chmod 600 .env`），在本机安装并登录 `agy`，将 `.env` 中的 `AGY_BINARY` 设为持久的绝对路径，再从仓库运行以下命令。需要 Node.js >= 24，无需额外依赖或 root 权限。
+
+```sh
+pnpm build
+pnpm service:doctor
+pnpm service:install --dry-run
+pnpm service:install
+pnpm service:status
+pnpm service:restart
+pnpm service:logs --lines 50
+pnpm service:uninstall --dry-run
+pnpm service:uninstall
+```
+
+`install` 写入并启动用户服务（macOS 会替换并重新加载指定 label）；`uninstall` 停止并移除服务，但保留 `.env`、状态文件和日志。重启会中断正在进行的 Bot 任务。同一个 Bot Token 不应同时运行两个服务。
+
+- macOS 默认 label 为 `com.agy-telegram-bot.service`，配置位于 `~/Library/LaunchAgents/<label>.plist`，日志位于 `~/Library/Logs/<label>.log`。请在已登录桌面用户的 GUI 会话中操作。
+- Linux 默认 unit 为 `agy-telegram-bot.service`，配置位于 `~/.config/systemd/user/<unit>`。使用 `systemctl --user` 和 `journalctl --user`，不操作系统级服务；需要运行中的用户管理器和会话总线。退出登录后继续运行可能需要管理员为该用户启用 lingering；CLI 不自动修改此策略。
+- `--label <name>` 为各命令指定服务名（首字符为字母或数字，其余限字母、数字、点、下划线、连字符，总长不超过 128）。Linux 可省略 `.service` 后缀。接管手工安装的服务时，请始终使用其原 label；旧 macOS 模板使用 `com.example.agy-telegram-bot`，与 CLI 默认值不同。
+- `--node /absolute/path/to/node` 指定可执行文件。自动解析符号链接，必要时尝试已知 fnm default 别名。Node < 24 或仍处于瞬态目录（`fnm_multishells`、`.cache`、`/tmp`、`/var/folders`）时拒绝安装。升级或删除 Node 版本后，先检查干跑结果，再重新安装以更新固定路径。
+- `--env-file <path>` 默认为仓库内的 `.env`；`--log-file <path>` 覆盖 macOS 日志路径（安装和读取日志时须保持一致）。文件路径支持绝对路径、相对终端当前目录的路径及 `~/...`。`--lines <n>` 默认 50，允许 1–1000。
+- 所有命令均支持 `--dry-run`：不写磁盘，不调用服务管理器或 journal。安装干跑仍校验构建与配置；doctor/install 可能执行指定 Node 的只读 `--version` 探测。doctor 干跑跳过 agy 探测，仅展示待执行的服务查询。
+
+```sh
+pnpm service:install --label com.example.agy-telegram-bot --node /path/to/persistent/node --dry-run
+pnpm service:status --label com.example.agy-telegram-bot
+```
+
+`doctor` 是只读自检，构建前也能运行：检查指定 Node、本机 `agy >= 1.5.15`、构建产物、dotenv 配置及权限、工作目录与状态文件隔离、已有状态文件权限，以及服务配置和运行状态。不创建工作目录，不连接 Telegram，也不验证账号登录。存在 `[FAIL]` 时退出码为 1，仅有 `[OK]`/`[WARN]` 时为 0。服务未安装或未加载、文件权限过宽均作为警告，因此安装前也可自检。
+
+密钥仅保留在 `.env`，通过 `--env-file=...` 引用，绝不嵌入服务配置。外部命令的输出和错误不原样展示：状态只显示摘要；日志只保留已知结构化 Bot 事件的时间、事件名、PID、计数及尝试次数，其他文本和字段均被抑制。探测与服务管理命令使用最小环境，不继承密钥或 `NODE_OPTIONS`。
+
+`pnpm` 命令使用已有开发依赖 `tsx`，因此 doctor 无需预构建。构建后可脱离 `tsx` 运行同一个 CLI，例如 `node dist/ops/service.js doctor` 或 `node dist/ops/service.js install --dry-run`。
+
+### macOS（`launchd`）手工模板
 
 仓库提供了通用模板 [`scripts/com.example.agy-telegram-bot.plist.example`](./scripts/com.example.agy-telegram-bot.plist.example)：
 
@@ -177,7 +213,14 @@ macOS 提示：建议在本地桌面会话或 `launchd` 下常驻运行，避免
 
 ### Linux（`systemd`）
 
-可在 `~/.config/systemd/user/agy-telegram-bot.service` 新建用户级服务，将 `ExecStart` 指向 Node >= 24 可执行文件并传入 `--env-file=/path/to/agy-telegram-bot/.env /path/to/agy-telegram-bot/dist/index.js`，同时在 `.env` 中配置 `AGY_BINARY` 绝对路径，最后运行 `systemctl --user enable --now agy-telegram-bot` 启用。
+手工部署可将 [`scripts/agy-telegram-bot.service.example`](./scripts/agy-telegram-bot.service.example) 复制到 `~/.config/systemd/user/agy-telegram-bot.service`。将 `/path/to/node`、`/path/to/agy-telegram-bot` 与 `/home/YOUR_USER/...` 替换为持久的绝对路径；包含特殊字符的路径需正确加引号和转义（CLI 会自动处理）。在 `.env` 中配置 `AGY_BINARY` 绝对路径，然后运行：
+
+```sh
+systemctl --user daemon-reload
+systemctl --user enable --now agy-telegram-bot.service
+```
+
+模板在失败后等待 10 秒重启，停止超时为 15 秒，标准输出和错误写入用户 journal，不嵌入任何密钥。
 
 ## 安全边界与已知限制
 
@@ -194,7 +237,7 @@ pnpm build
 pnpm test
 ```
 
-全部自动化测试基于本地离线模拟固件（`tests/fixture-acp.mjs`）运行，不访问外网，也不消耗真实账号额度。
+全部自动化测试使用本地离线模拟固件（`tests/fixture-acp.mjs`），运维测试通过依赖注入和临时目录运行；不访问外网、不消耗真实账号额度，也不触碰真实用户服务目录或服务管理器。
 
 ## 开源协议
 

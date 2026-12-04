@@ -17,8 +17,9 @@ export function parseSupportedVersion(output: string): string {
     (major === 1 && minor === 5 && patch === 15 && match[4])) throw new Error("需要 agy >= 1.5.15");
   return match[1] + "." + match[2] + "." + match[3] + (match[4] ?? "");
 }
-export async function checkAgyVersion(binary: string): Promise<string> {
+export async function checkAgyVersion(binary: string, probe?: (binary: string) => Promise<string>): Promise<string> {
   try {
+    if (probe) return parseSupportedVersion(await probe(binary));
     const env = { ...process.env }; delete env.TELEGRAM_BOT_TOKEN; delete env.TELEGRAM_ALLOWED_USER_IDS;
     const { stdout } = await promisify(execFile)(binary, ["--version"], { timeout: 10000, maxBuffer: 65536, env });
     return parseSupportedVersion(stdout);

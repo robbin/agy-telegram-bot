@@ -12,7 +12,13 @@
     "build": "tsc -p tsconfig.build.json",
     "start": "node --env-file-if-exists=.env dist/index.js",
     "dev": "node --env-file-if-exists=.env --import tsx src/index.ts",
-    "test": "node --import tsx --test tests/*.test.ts"
+    "test": "node --import tsx --test tests/*.test.ts",
+    "service:doctor": "node --import tsx src/ops/service.ts doctor",
+    "service:install": "node --import tsx src/ops/service.ts install",
+    "service:uninstall": "node --import tsx src/ops/service.ts uninstall",
+    "service:restart": "node --import tsx src/ops/service.ts restart",
+    "service:status": "node --import tsx src/ops/service.ts status",
+    "service:logs": "node --import tsx src/ops/service.ts logs"
   },
   "dependencies": { "grammy": "^1.38.4", "zod": "^4.1.13" },
   "devDependencies": { "@types/node": "^24.10.1", "tsx": "^4.20.6", "typescript": "^5.9.3" }

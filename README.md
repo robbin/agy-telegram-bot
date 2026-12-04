@@ -160,7 +160,43 @@ This is a best-effort safety instruction, not an exactly-once execution guarante
 
 ## Keep It Running
 
-### macOS (`launchd`)
+### Deployment and operations CLI
+
+Run from the repository after configuring `.env` (`chmod 600 .env`) and installing/authenticating `agy` locally. Set `AGY_BINARY` in `.env` to a persistent absolute path. Node.js >= 24 is required; no extra packages or root privileges are needed.
+
+```sh
+pnpm build
+pnpm service:doctor
+pnpm service:install --dry-run
+pnpm service:install
+pnpm service:status
+pnpm service:restart
+pnpm service:logs --lines 50
+pnpm service:uninstall --dry-run
+pnpm service:uninstall
+```
+
+`install` writes and starts a user service (replacing/reloading the selected label on macOS); `uninstall` stops/removes it but preserves `.env`, state and logs. Restart interrupts active bot tasks. Do not run two services for the same bot token.
+
+- macOS defaults: label `com.agy-telegram-bot.service`, configuration `~/Library/LaunchAgents/<label>.plist`, logs `~/Library/Logs/<label>.log`. Run in the logged-in desktop user's GUI session.
+- Linux defaults: unit `agy-telegram-bot.service`, configuration `~/.config/systemd/user/<unit>`. Uses `systemctl --user` and `journalctl --user`, not system-wide services; a running user manager/session bus is required. Continued operation after logout may require an administrator to enable lingering for your user; the CLI does not change that policy.
+- `--label <name>` selects the service for every command (letters/digits first, then letters/digits/dots/underscores/hyphens, at most 128 characters). On Linux the `.service` suffix is optional. When adopting an existing manual installation, use its exact label consistently; the old macOS example uses `com.example.agy-telegram-bot`, not the CLI default.
+- `--node /absolute/path/to/node` overrides the executable. Symlinks are resolved and known fnm default aliases are tried when necessary. Installation refuses Node < 24 or unresolved transient paths (`fnm_multishells`, `.cache`, `/tmp`, `/var/folders`). Inspect the dry-run after upgrading/removing a Node version, then reinstall to update the pinned path.
+- `--env-file <path>` defaults to the repository's `.env`; `--log-file <path>` overrides the macOS log path (use it for both install and logs). File overrides support absolute paths, paths relative to your terminal directory, and `~/...`. `--lines <n>` defaults to 50 and accepts 1–1000.
+- Every command accepts `--dry-run`: no writes or service-manager/journal calls. Install still validates the build and configuration; doctor/install may execute the selected Node's read-only `--version` probe. Doctor dry-run skips the agy probe and defers the service query.
+
+```sh
+pnpm service:install --label com.example.agy-telegram-bot --node /path/to/persistent/node --dry-run
+pnpm service:status --label com.example.agy-telegram-bot
+```
+
+`doctor` is read-only and works before building: it checks the selected Node, local `agy >= 1.5.15`, build artifact, dotenv configuration and permissions, workspace/state isolation, existing state permissions, and service configuration/status. It does not create the workspace, contact Telegram, or verify account login. `[FAIL]` returns exit code 1; only `[OK]`/`[WARN]` returns 0. Missing/unloaded services and overly broad file permissions are warnings, so it can be used before installation.
+
+Credentials remain exclusively in `.env`, referenced with `--env-file=...`, never embedded in service files. External command errors/output are not echoed verbatim: status shows only a summary, and logs retain only known structured bot events (time/event/PID/count/attempt), suppressing all other text and fields. Probes and manager commands use a minimal environment without credentials or `NODE_OPTIONS`.
+
+The `pnpm` commands use the existing development dependency `tsx`, so doctor needs no prebuild. After building, the same CLI works without `tsx`, e.g. `node dist/ops/service.js doctor` or `node dist/ops/service.js install --dry-run`.
+
+### macOS (`launchd`) manual template
 
 A generic template is provided at [`scripts/com.example.agy-telegram-bot.plist.example`](./scripts/com.example.agy-telegram-bot.plist.example).
 
@@ -177,7 +213,14 @@ Tip for macOS users: running the bot via a local desktop session or `launchd` av
 
 ### Linux (`systemd`)
 
-Create a user service unit under `~/.config/systemd/user/agy-telegram-bot.service` pointing `ExecStart` to your Node >= 24 binary with `--env-file=/path/to/agy-telegram-bot/.env /path/to/agy-telegram-bot/dist/index.js`, set `AGY_BINARY` to the absolute path of `agy` in `.env`, then enable it with `systemctl --user enable --now agy-telegram-bot`.
+For manual deployment, copy [`scripts/agy-telegram-bot.service.example`](./scripts/agy-telegram-bot.service.example) to `~/.config/systemd/user/agy-telegram-bot.service`. Replace `/path/to/node`, `/path/to/agy-telegram-bot` and `/home/YOUR_USER/...` with persistent absolute paths; quote/escape paths containing special characters (the CLI handles this automatically). Set `AGY_BINARY` to the absolute path of `agy` in `.env`. Then run:
+
+```sh
+systemctl --user daemon-reload
+systemctl --user enable --now agy-telegram-bot.service
+```
+
+The template restarts on failure after 10 seconds, allows 15 seconds to stop, and sends stdout/stderr to the user journal. It never embeds credentials.
 
 ## Security & Scope
 
@@ -194,7 +237,7 @@ pnpm build
 pnpm test
 ```
 
-All tests run offline against the local mock ACP fixture (`tests/fixture-acp.mjs`) with zero external network calls and zero account quota usage.
+All tests run offline using the local mock ACP fixture (`tests/fixture-acp.mjs`) and injected operations runners with temporary directories. No external network calls, account quota usage, real user service directories or service managers are involved.
 
 ## License
 
