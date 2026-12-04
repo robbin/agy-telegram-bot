@@ -10,6 +10,7 @@ import { parseQuestionForm, questionTextTarget, type PendingQuestion } from "./q
 import { t, UiError, UiErrorCode, documentPrompt, resolveLocale, type Locale, type CardStatus, type NoticeCode } from "../i18n.js";
 import { saveUpload, UPLOAD_FAILED } from "./uploads.js";
 import { prepareOutboundFile, type OutboundFile } from "./outbound-files.js";
+import { applySessionInstructions, buildSessionInstructions } from "./instructions.js";
 import { Recovery, type RecoveryOptions } from "./recovery.js";
 import { AsyncOutputBuffer, type AsyncOutputOptions } from "./async-output.js";
 export type { PendingQuestion } from "./questions.js";
@@ -67,8 +68,10 @@ export class SessionManager {
   private recovery: Recovery;
   private asyncOutput: AsyncOutputBuffer;
   private stopping = false;
+  private sessionInstructionsEnabled: boolean;
   constructor(readonly client: AcpClient, private store: StateStore,
-    private config: Pick<Config, "defaultCwd" | "allowedCwdRoots" | "stateFile" | "cancelTimeoutMs" | "quietNoticeMs"> & Partial<Pick<Config, "locale">> & RecoveryOptions & { asyncOutput?: AsyncOutputOptions }) {
+    private config: Pick<Config, "defaultCwd" | "allowedCwdRoots" | "stateFile" | "cancelTimeoutMs" | "quietNoticeMs"> & Partial<Pick<Config, "locale">> & RecoveryOptions & { asyncOutput?: AsyncOutputOptions; sessionInstructions?: boolean }) {
+    this.sessionInstructionsEnabled = config.sessionInstructions ?? true;
     this.asyncOutput = new AsyncOutputBuffer({
       onOutput: (chatKey, _sessionId, text) => this.emit({ kind: "async-output", chatKey, text }),
       onTyping: chatKey => this.emit({ kind: "async-typing", chatKey }),
@@ -80,7 +83,7 @@ export class SessionManager {
       },
       canContinue: (chatKey, id) => { const r = this.recoveryRuntime(chatKey, id); return !!r && !r.tracker.activeTurn; },
       cancel: chatKey => this.cancelRuntime(chatKey, this.runtime(chatKey)),
-      start: (chatKey, content) => this.startPrompt(chatKey, this.runtime(chatKey), content),
+      start: (chatKey, content) => this.startPrompt(chatKey, this.runtime(chatKey), content, { injectInstructions: false }),
       suspend: id => this.watch.suspendStall(id), clear: id => this.watch.clearStall(id),
       notice: (chatKey, code, values) => this.emit({ kind: "notice", chatKey, code, values }),
     }, config);
@@ -253,11 +256,12 @@ export class SessionManager {
     this.clearMetadata(r); this.openingSessions++;
     try {
       const session = sessionId ? await this.client.resumeSession(sessionId, cwd) : await this.client.newSession(cwd);
-      await this.adopt(chatKey, r, session, cwd);
+      await this.adopt(chatKey, r, session, cwd, !sessionId);
     } finally { this.openingSessions--; if (!this.openingSessions) this.earlyMetadata.clear(); }
   }
-  private async adopt(chatKey: string, r: Runtime, session: { sessionId: string; configOptions: AcpConfigOption[] }, cwd: string): Promise<void> {
+  private async adopt(chatKey: string, r: Runtime, session: { sessionId: string; configOptions: AcpConfigOption[] }, cwd: string, isNew: boolean): Promise<void> {
     r.state.activeSessionId = session.sessionId; r.state.activeSessionCwd = cwd;
+    if (isNew && this.sessionInstructionsEnabled) r.state.sessionInstructionsPending = true;
     r.options = session.configOptions; r.version++;
     // Keep history replay gated until the entire open operation (including preferences) completes.
     // Other loaded chats remain eligible while openingSessions is nonzero.
@@ -286,11 +290,23 @@ export class SessionManager {
       this.startPrompt(chatKey, r, content);
     });
   }
-  private startPrompt(chatKey: string, r: Runtime, content: string | PromptContentBlock[]): ActiveTurn {
+  private startPrompt(chatKey: string, r: Runtime, content: string | PromptContentBlock[], options?: { injectInstructions?: boolean }): ActiveTurn {
     if (r.tracker.activeTurn?.canceling) throw new UiError(UiErrorCode.Canceling);
+    const inject = this.sessionInstructionsEnabled && options?.injectInstructions !== false && r.state.sessionInstructionsPending === true &&
+      !(typeof content === "string" && /^\/compact(?:\s|$)/i.test(content));
+    if (inject) {
+      const { text, customSkipped } = buildSessionInstructions({ defaultCwd: this.config.defaultCwd,
+        allowedRoots: this.config.allowedCwdRoots, stateFile: this.config.stateFile });
+      if (customSkipped) log("bot_instructions_skipped");
+      content = applySessionInstructions(content, text);
+    }
     this.asyncOutput.flush(chatKey);
     const { rpcId, promise } = this.client.prompt(r.state.activeSessionId!, content);
     const turn = r.tracker.register(r.state.activeSessionId!, rpcId);
+    if (inject) {
+      delete r.state.sessionInstructionsPending;
+      try { this.save(chatKey, r); } catch { log("state_invalid"); }
+    }
     this.watch.activity(r.state.activeSessionId!, this.busy(r));
     void promise.then(result => {
       // Do not let a late response from a reset/closed turn repopulate usage.
@@ -319,7 +335,7 @@ export class SessionManager {
       if (lowered !== "compact" && !r.commandsReady) await this.waitForCommands(r);
       const canonical = r.availableCommands.get(lowered)?.name ?? (lowered === "compact" ? "compact" : undefined);
       if (!canonical) return false;
-      this.startPrompt(chatKey, r, "/" + canonical + text.slice(name.length + 1)); return true;
+      this.startPrompt(chatKey, r, "/" + canonical + text.slice(name.length + 1), { injectInstructions: false }); return true;
     });
   }
   outboundBaseCwd(chatKey: string): string {
@@ -405,7 +421,7 @@ export class SessionManager {
       try { await this.client.closeSession(r.state.activeSessionId); } catch { /* already closed is idempotent */ }
     }
     r.loaded = false; r.options = []; r.version++;
-    delete r.state.activeSessionId; delete r.state.activeSessionCwd;
+    delete r.state.activeSessionId; delete r.state.activeSessionCwd; delete r.state.sessionInstructionsPending;
     this.save(chatKey, r);
   }
   resumeSession(chatKey: string, session: SessionInfo): Promise<void> {

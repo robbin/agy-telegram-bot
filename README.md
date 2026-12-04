@@ -113,17 +113,23 @@ Batches are bounded to 10 items and a 32000-character collection budget (an indi
 
 `/cancel` and `/new force` discard batches still waiting for debounce; already-started inbound jobs finish registration before cancellation/session changes. Other session/config changes, their menu buttons and native commands flush earlier input first (they can still refuse a switch while a turn is running). Read-only commands leave pending input intact. Shutdown drops unflushed batches, aborts downloads and drains started deliveries.
 
-## Files from the Agent
+## Agent File Delivery
 
 Use `/send <path> [| caption]` to fetch a local file without interrupting a running turn or suspending guarded stall recovery. Relative paths use the loaded session's cwd, otherwise the default cwd; absolute paths and `~/...` are supported.
 
-To return generated files automatically, ask the agent to put each directive on its own line in its final reply:
+New sessions automatically receive the built-in Telegram channel and file-delivery protocol with their first ordinary user message. It tells the agent to return requested final deliverables (not drafts, logs, unrequested scripts or credentials) using one directive per file in its final reply:
 
 ```text
 [[send-file: reports/result.pdf | Optional caption]]
 ```
 
-Completed turns and settled background async outputs can send files (at most 10 per turn/output batch); `[[send-file: ...]]` directives are removed from the displayed reply. Directives inside backtick/tilde code fences and ordinary Markdown links do not trigger uploads. This protocol is not injected into ordinary user prompts.
+Completed turns and settled background async outputs can send files (at most 10 per turn/output batch); `[[send-file: ...]]` directives are removed from the displayed reply. Directives inside backtick/tilde code fences and ordinary Markdown links do not trigger uploads. Use filesystem paths, not `file://` URLs.
+
+Optionally maintain `<DEFAULT_CWD>/BOT.md` (by default `~/.agy-telegram-bot/BOT.md`) for persona, style and behavior rules. The bridge reads it from the configured default directory, never a per-chat `/cwd` or `/new <path>` directory. It is injected together with the built-in protocol as a frozen snapshot at the first ordinary message (text, photos, documents or batches); later edits take effect in the next new session, not the current one. The bridge does not create or modify this file.
+
+`BOT.md` is limited to 32 KiB (32768 bytes), normalized from UTF-8 with optional BOM and CRLF/CR line endings. Missing or blank files silently fall back to the built-in protocol. Resolved paths must stay inside `ALLOWED_CWD_ROOTS`; both raw and resolved paths must pass the same sensitive-path and state-file checks as outbound files. Only regular files are read through a validated descriptor, with symlink/race checks and NUL-byte rejection. Unsafe or unreadable files are skipped without blocking conversation; only `bot_instructions_skipped` is logged, without paths or content. In-root symlinks to safe regular files are supported.
+
+Explicit `/resume` and existing sessions restored from older state files do not receive an injection. Native slash commands, `/compact` and `[System Auto-Recovery]` continuations are never prefixed; if they come first, injection remains pending until the first ordinary user message. A disconnect or restart before that message preserves the pending flag; once dispatched, later turns, steering and automatic reconnects do not inject again. If persisting the consumed flag fails, `state_invalid` is logged and the current process still avoids reinjection, but a restart from stale disk state can inject again.
 
 Outbound files must be nonempty and at most 50MB. PNG/JPEG/WebP up to 10MB use photos (larger images use documents); MP3/M4A/OGG/WAV/FLAC/AAC use audio; all other formats, including GIF/SVG/PDF, use documents. Telegram 400 errors for photo/audio automatically fall back to a document once. Captions are plain text, limited to 1024 characters.
 

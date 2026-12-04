@@ -80,7 +80,7 @@ export function extractOutboundFiles(text: string): { text: string; requests: Ou
   }
   return { text: clean, requests, truncated };
 }
-function sensitive(path: string): boolean {
+export function isSensitivePath(path: string): boolean {
   const parts = path.toLowerCase().split("/"), name = parts.at(-1)!;
   if (parts.some(p => [".ssh", ".gnupg", ".aws", ".kube", ".docker"].includes(p))) return true;
   if (parts.some((p, i) => (p === ".config" && ["gh", "gcloud", "agy-telegram-bot"].includes(parts[i + 1] ?? "")) ||
@@ -104,7 +104,7 @@ export function prepareOutboundFile(rawPath: string, options: {
     try { canonical = realpathSync(path); } catch { return fail("notFound"); }
     if (!options.allowedRoots.some(root => within(canonical, canonicalPath(root)))) fail("notAllowed");
     const state = canonicalPath(options.stateFile);
-    const blocked = (p: string) => p === state || p.startsWith(state + ".") || sensitive(p);
+    const blocked = (p: string) => p === state || p.startsWith(state + ".") || isSensitivePath(p);
     // Check both names so a harmless-looking symlink cannot bypass a sensitive target (or vice versa).
     if (blocked(canonical) || blocked(path)) fail("blocked");
     const before = lstatSync(canonical);

@@ -1,0 +1,363 @@
+import test, { type TestContext } from "node:test";
+import assert from "node:assert/strict";
+import fs, { mkdirSync, writeFileSync, readFileSync, readdirSync, symlinkSync, renameSync, unlinkSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { execFileSync } from "node:child_process";
+import { dirname, resolve } from "node:path";
+import type { Message } from "grammy/types";
+import { BOT_INSTRUCTIONS_FILENAME, MAX_BOT_INSTRUCTIONS_BYTES, BUILTIN_SESSION_INSTRUCTIONS,
+  loadCustomBotInstructions, buildSessionInstructions, applySessionInstructions } from "../src/bridge/instructions.js";
+import { SessionManager } from "../src/bridge/session-manager.js";
+import { StateStore } from "../src/bridge/state-store.js";
+import { RpcAcpClient } from "../src/acp/client.js";
+import { StdioTransport } from "../src/acp/transport.js";
+import { Watch } from "../src/acp/watch.js";
+import type { JsonRpcMessage, PromptContentBlock } from "../src/acp/types.js";
+import { continuationPrompt } from "../src/bridge/recovery.js";
+import { applyMessageContext, extractMessageContext } from "../src/telegram/context.js";
+import { documentPrompt, t as text, UiError, UiErrorCode } from "../src/i18n.js";
+import { safeLogs } from "../src/ops/service.js";
+import { setup, temp, until, fixture } from "./helpers.js";
+import { mockTelegram } from "./telegram-helpers.js";
+
+const header = "[Telegram Bridge Session Instructions]";
+const customHeader = "[Custom Bot Instructions (BOT.md)]";
+const builtin = header + "\n" + BUILTIN_SESSION_INSTRUCTIONS + "\n[End Telegram Bridge Session Instructions]";
+const prompts = (h: { sent: JsonRpcMessage[] }) => h.sent.filter(f => f.method === "session/prompt")
+  .map(f => (f.params as { prompt: PromptContentBlock[] }).prompt);
+const promptText = (h: { sent: JsonRpcMessage[] }, index = 0) => prompts(h)[index]!.filter(b => b.type === "text").map(b => b.text).join("\n");
+const idle = (manager: SessionManager) => until(() => !manager.snapshot("1").turn);
+const pending = (manager: SessionManager) => manager.snapshot("1").state.sessionInstructionsPending;
+const instructionsOptions = (h: ReturnType<typeof setup>) => ({ defaultCwd: h.cwd, allowedRoots: h.config.allowedCwdRoots, stateFile: h.stateFile });
+function files(t: TestContext) {
+  const root = temp(t), cwd = resolve(root, "work"), path = resolve(cwd, BOT_INSTRUCTIONS_FILENAME);
+  mkdirSync(cwd);
+  const options = { defaultCwd: cwd, allowedRoots: [root], stateFile: resolve(root, "state.json") };
+  return { root, cwd, path, options, load: () => loadCustomBotInstructions(options) };
+}
+function restarted(t: TestContext, h: ReturnType<typeof setup>, defaultEnabled = false) {
+  const sent: JsonRpcMessage[] = [];
+  const client = new RpcAcpClient(() => {
+    const transport = new StdioTransport({ binary: process.execPath, args: [fixture], cwd: h.cwd });
+    const send = transport.send.bind(transport);
+    transport.send = frame => { sent.push(frame); return send(frame); };
+    return transport;
+  }, 2000);
+  const { sessionInstructions: _enabled, ...config } = h.config;
+  const manager = new SessionManager(client, new StateStore(h.stateFile), defaultEnabled ? config : h.config);
+  t.after(() => manager.dispose());
+  return { manager, sent };
+}
+
+test("SessionManager defaults to enabled without the optional config field", async t => {
+  const h = setup(t); await h.manager.dispose();
+  const fresh = restarted(t, h, true);
+  await fresh.manager.prompt("1", "hello");
+  assert.equal(promptText(fresh), builtin + "\n\nhello");
+  assert.equal(pending(fresh.manager), undefined);
+});
+for (const content of [undefined, "", " \uFEFF\r\n\t "]) test("missing/blank BOT.md silently injects only builtin: " + JSON.stringify(content), async t => {
+  const h = setup(t, { sessionInstructions: true }), logs: string[] = [];
+  t.mock.method(console, "log", (value: unknown) => logs.push(String(value)));
+  if (content !== undefined) writeFileSync(resolve(h.cwd, BOT_INSTRUCTIONS_FILENAME), content);
+  assert.deepEqual(loadCustomBotInstructions(instructionsOptions(h)), { kind: "missing" });
+  await h.manager.prompt("1", "hello");
+  assert.equal(promptText(h), builtin + "\n\nhello");
+  assert.ok(!promptText(h).includes(customHeader));
+  for (const phrase of ["[[send-file:", "Telegram private-chat", "10 MB", "50 MB", "10 files", "outside fenced code blocks",
+    "file://", "final artifacts", "intermediate drafts", "logs", "unrequested scripts", "sensitive/credential"])
+    assert.ok(promptText(h).includes(phrase), phrase);
+  assert.deepEqual(logs, []);
+});
+test("BOT.md BOM/newlines normalize once; snapshot is frozen until /new", async t => {
+  const h = setup(t, { sessionInstructions: true }), path = resolve(h.cwd, BOT_INSTRUCTIONS_FILENAME);
+  writeFileSync(path, "\uFEFF  Be kind.\r\nUse short replies.\rStay safe. \r\n");
+  const expected = "Be kind.\nUse short replies.\nStay safe.";
+  assert.deepEqual(loadCustomBotInstructions(instructionsOptions(h)), { kind: "ok", text: expected });
+  const first = buildSessionInstructions(instructionsOptions(h));
+  assert.equal(first.customSkipped, false);
+  assert.equal(first.text, header + "\n" + BUILTIN_SESSION_INSTRUCTIONS + "\n\n" + customHeader + "\n" + expected + "\n[End Telegram Bridge Session Instructions]");
+  await h.manager.prompt("1", "first"); await idle(h.manager);
+  writeFileSync(path, "NEW RULES");
+  await h.manager.prompt("1", "second"); await idle(h.manager);
+  assert.equal(promptText(h), first.text + "\n\nfirst"); assert.equal(promptText(h, 1), "second");
+  await h.manager.newSession("1"); await h.manager.prompt("1", "third");
+  assert.equal(promptText(h, 2), buildSessionInstructions(instructionsOptions(h)).text + "\n\nthird");
+  assert.equal(new StateStore(h.stateFile).get("1")?.sessionInstructionsPending, undefined);
+});
+for (const change of ["cwd", "new-path"]) test("configured BOT.md stays fixed across directory changes: " + change, async t => {
+  const h = mockTelegram(t, {}, "phase2", { sessionInstructions: true, messageBatchMs: 0 });
+  writeFileSync(resolve(h.cwd, BOT_INSTRUCTIONS_FILENAME), "CONFIG RULES");
+  writeFileSync(resolve(h.other, BOT_INSTRUCTIONS_FILENAME), "WRONG RULES");
+  if (change === "cwd") { await h.message("/cwd " + h.other); await h.message("/new"); }
+  else await h.message("/new " + h.other);
+  await h.message("hello");
+  assert.equal(h.manager.snapshot("1").state.activeSessionCwd, h.other);
+  assert.ok(promptText(h).includes("CONFIG RULES")); assert.ok(!promptText(h).includes("WRONG RULES"));
+});
+test("explicit /resume discards pending instructions, including after an unused /new", async t => {
+  const h = mockTelegram(t, {}, "phase2", { sessionInstructions: true, messageBatchMs: 0 });
+  await h.message("/new"); assert.equal(pending(h.manager), true);
+  await h.message("/resume history-1"); assert.equal(pending(h.manager), undefined);
+  await h.message("hello"); assert.equal(promptText(h), "hello");
+});
+test("legacy version 1 state resumes without injecting", async t => {
+  const h = setup(t, { sessionInstructions: true }); await h.manager.dispose();
+  mkdirSync(dirname(h.stateFile), { recursive: true });
+  writeFileSync(h.stateFile, JSON.stringify({ version: 1, chats: { "1": {
+    defaultCwd: h.cwd, activeSessionCwd: h.cwd, activeSessionId: "legacy-session", updatedAt: new Date().toISOString(),
+  } } }));
+  const fresh = restarted(t, h);
+  await fresh.manager.prompt("1", "legacy");
+  assert.equal(promptText(fresh), "legacy"); assert.ok(fresh.sent.some(f => f.method === "session/resume"));
+});
+for (const reset of ["disconnect", "restart"]) test("pending survives before-first-message " + reset + ", consumed state does not reinject", async t => {
+  const h = setup(t, { sessionInstructions: true }); await h.manager.newSession("1");
+  assert.equal(new StateStore(h.stateFile).get("1")?.sessionInstructionsPending, true);
+  let active: { manager: SessionManager; sent: JsonRpcMessage[] } = h;
+  if (reset === "disconnect") await h.client.forceReset("test_reset");
+  else { await h.manager.dispose(); active = restarted(t, h); }
+  await active.manager.prompt("1", "first"); await idle(active.manager);
+  assert.equal(promptText(active), builtin + "\n\nfirst");
+  assert.equal(new StateStore(h.stateFile).get("1")?.sessionInstructionsPending, undefined);
+  if (reset === "disconnect") await h.client.forceReset("test_reset");
+  else { await active.manager.dispose(); active = restarted(t, h); }
+  await active.manager.prompt("1", "after reset");
+  assert.equal(promptText(active, prompts(active).length - 1), "after reset");
+  assert.ok(active.sent.some(f => f.method === "session/resume"));
+});
+for (const command of ["/swarm build", "/compact"]) test("native command preserves pending for the first ordinary message: " + command, async t => {
+  const h = setup(t, { sessionInstructions: true, mode: "native-commands" });
+  assert.equal(await h.manager.nativeCommand("1", command), true); await idle(h.manager);
+  assert.equal(promptText(h), command); assert.equal(pending(h.manager), true);
+  assert.equal(new StateStore(h.stateFile).get("1")?.sessionInstructionsPending, true);
+  await h.manager.prompt("1", "hello"); assert.equal(promptText(h, 1), builtin + "\n\nhello");
+});
+for (const command of ["/compact", "/COMPACT summarize\nplease"]) test("direct compact prompt also preserves pending: " + command, async t => {
+  const h = setup(t, { sessionInstructions: true });
+  await h.manager.prompt("1", command); await idle(h.manager);
+  assert.equal(promptText(h), command); assert.equal(pending(h.manager), true);
+  await h.manager.prompt("1", "/compactly ordinary text");
+  assert.equal(promptText(h, 1), builtin + "\n\n/compactly ordinary text");
+});
+test("applySessionInstructions copies only changed blocks and retains leading image order", () => {
+  const image: PromptContentBlock = { type: "image", data: "a", mimeType: "image/png" };
+  const content: PromptContentBlock[] = [image, { type: "text", text: "first" }, { type: "text", text: "second" }];
+  const original = structuredClone(content); Object.freeze(content); for (const block of content) Object.freeze(block);
+  const result = applySessionInstructions(content, "rules");
+  assert.deepEqual(result, [image, { type: "text", text: "rules\n\nfirst" }, content[2]]);
+  assert.deepEqual(content, original); assert.notEqual(result, content);
+  assert.equal(result[0], image); assert.equal(result[2], content[2]); assert.notEqual(result[1], content[1]);
+  assert.deepEqual(applySessionInstructions([image], "rules"), [{ type: "text", text: "rules" }, image]);
+  assert.deepEqual(applySessionInstructions([], "rules"), [{ type: "text", text: "rules" }]);
+  assert.equal(applySessionInstructions("hello", "rules"), "rules\n\nhello");
+});
+for (const count of [1, 2]) test("Telegram first photo/album preserves image order and original text: " + count, async t => {
+  const h = mockTelegram(t, { fetch: async url => new Response(String(url).endsWith("one") ? "one" : "two") }, "phase2",
+    { sessionInstructions: true, messageBatchMs: 0, albumDebounceMs: 30 });
+  const photo = (id: string, messageId: number) => ({ photo: [{ file_id: id, file_unique_id: id, width: 10, height: 10 }],
+    message_id: messageId, ...(count === 2 ? { media_group_id: "album" } : {}) });
+  h.files.set("one", { file_path: "one" }); h.files.set("two", { file_path: "two" });
+  if (count === 2) await h.media(photo("two", 20));
+  await h.media(photo("one", 10)); await until(() => prompts(h).length === 1);
+  assert.deepEqual(prompts(h)[0], [
+    ...["one", ...(count === 2 ? ["two"] : [])].map(value => ({ type: "image", data: Buffer.from(value).toString("base64"), mimeType: "image/jpeg" })),
+    { type: "text", text: builtin + "\n\n" + text("zh", count === 1 ? "imagePrompt" : "imagesPrompt", { count }) },
+  ]);
+});
+test("Telegram first document preserves saved path, metadata and caption", async t => {
+  const h = mockTelegram(t, { fetch: async () => new Response("file data") }, "phase2", { sessionInstructions: true, messageBatchMs: 0 });
+  h.files.set("doc", { file_path: "doc" });
+  await h.media({ document: { file_id: "doc", file_unique_id: "doc", mime_type: "text/plain", file_name: "note.txt" }, caption: "read this" });
+  const directory = resolve(h.cwd, ".telegram-uploads"), path = resolve(directory, readdirSync(directory)[0]!);
+  assert.equal(readFileSync(path, "utf8"), "file data");
+  assert.equal(promptText(h), builtin + "\n\nread this\n\n" + documentPrompt("zh", path, "text/plain", 9));
+});
+for (const kind of ["quote", "forward"]) test("Telegram first context message retains its exact formatted body: " + kind, async t => {
+  const h = mockTelegram(t, {}, "phase2", { sessionInstructions: true, messageBatchMs: 0, languageCode: "en" });
+  const body = { text: kind === "forward" ? "/compact" : "current", ...(kind === "quote" ? {
+    reply_to_message: { text: "original" }, quote: { text: "selected\nhttps://example.org" },
+  } : { forward_origin: { type: "hidden_user", sender_user_name: "Ada", date: 1704067200 } }) };
+  const context = extractMessageContext(body as Partial<Message>, { locale: "en", botId: 42 });
+  await h.media(body);
+  assert.equal(promptText(h), builtin + "\n\n" + applyMessageContext(body.text, context));
+});
+test("mixed first batch preserves document metadata and image order; steering never reinjects", async t => {
+  const h = setup(t, { sessionInstructions: true });
+  const images = ["one", "two"].map(value => ({ data: Buffer.from(value), mimeType: "image/png" }));
+  const batch = { images, documents: [{ data: Buffer.from("doc"), name: "note.txt", mimeType: "text/plain" }], text: "review all" };
+  const original = structuredClone(batch);
+  await h.manager.submitBatch("1", batch);
+  const directory = resolve(h.cwd, ".telegram-uploads"), path = resolve(directory, readdirSync(directory)[0]!);
+  assert.deepEqual(prompts(h)[0], [
+    ...images.map(image => ({ type: "image", data: image.data.toString("base64"), mimeType: image.mimeType })),
+    { type: "text", text: builtin + "\n\nreview all\n\n" + documentPrompt("en", path, "text/plain", 3) },
+  ]);
+  assert.deepEqual(structuredClone(batch), original);
+  await h.manager.prompt("1", "steer"); assert.equal(promptText(h, 1), "steer");
+});
+test("image-only first prompt prepends text without mutating the caller array", async t => {
+  const h = setup(t, { sessionInstructions: true });
+  const blocks: PromptContentBlock[] = [{ type: "image", data: "aGVsbG8=", mimeType: "image/png" }];
+  Object.freeze(blocks); Object.freeze(blocks[0]);
+  await h.manager.prompt("1", blocks);
+  assert.deepEqual(prompts(h)[0], [{ type: "text", text: builtin }, ...blocks]); assert.equal(blocks.length, 1);
+});
+test("explicitly disabled session instructions keep fixture prompts unchanged", async t => {
+  const h = setup(t, { sessionInstructions: false });
+  writeFileSync(resolve(h.cwd, BOT_INSTRUCTIONS_FILENAME), "RULES");
+  await h.manager.prompt("1", "hold");
+  assert.equal(promptText(h), "hold"); assert.equal(pending(h.manager), undefined);
+});
+test("Canceling rejection cannot consume pending; next ordinary message still injects", async t => {
+  const h = setup(t, { sessionInstructions: true, mode: "native-collab" });
+  await h.manager.nativeCommand("1", "/swarm build");
+  const turn = h.manager.snapshot("1").turn!; turn.canceling = true;
+  await assert.rejects(h.manager.prompt("1", "rejected"), (e: unknown) => e instanceof UiError && e.code === UiErrorCode.Canceling);
+  assert.equal(pending(h.manager), true); assert.equal(prompts(h).length, 1);
+  turn.canceling = false; await h.manager.cancel("1");
+  await h.manager.prompt("1", "accepted"); assert.equal(promptText(h, 1), builtin + "\n\naccepted");
+});
+for (const batch of [false, true]) test("upload save failure leaves pending intact: batch=" + batch, async t => {
+  const h = setup(t, { sessionInstructions: true }); await h.manager.newSession("1");
+  const path = resolve(h.cwd, ".telegram-uploads"); writeFileSync(path, "not a directory");
+  const file = { data: Buffer.from("data"), name: "doc.txt", mimeType: "text/plain" };
+  await assert.rejects(batch ? h.manager.submitBatch("1", { images: [], documents: [file] }) :
+    h.manager.document("1", file.data, file.name, file.mimeType), (e: unknown) => e instanceof UiError && e.code === UiErrorCode.UploadFailed);
+  assert.equal(pending(h.manager), true); assert.equal(prompts(h).length, 0);
+  unlinkSync(path); await h.manager.prompt("1", "hello"); assert.equal(promptText(h), builtin + "\n\nhello");
+});
+test("synchronous dispatch failure retains pending; persistence failure is safely logged and never reinjects in memory", async t => {
+  const h = setup(t, { sessionInstructions: true }); await h.manager.newSession("1");
+  const send = t.mock.method(h.client, "prompt", () => { throw new Error("offline"); });
+  await assert.rejects(h.manager.prompt("1", "not sent")); assert.equal(pending(h.manager), true); send.mock.restore();
+  const logs: string[] = []; t.mock.method(console, "log", (value: unknown) => logs.push(String(value)));
+  t.mock.method(h.store, "set", () => { throw new Error("private host path"); });
+  await h.manager.prompt("1", "sent"); await idle(h.manager);
+  assert.equal(pending(h.manager), undefined); assert.equal(promptText(h), builtin + "\n\nsent");
+  await h.manager.prompt("1", "next"); assert.equal(promptText(h, 1), "next");
+  assert.deepEqual(logs.map(line => JSON.parse(line).event), ["state_invalid"]);
+  assert.ok(!logs.join("").includes("private"));
+});
+for (const consumed of [false, true]) test("silent auto-recovery bypasses instructions even if still pending: " + consumed, async t => {
+  t.mock.method(Watch.prototype, "start", () => {});
+  const h = setup(t, { sessionInstructions: true, stallRecoveryEnabled: true, stallTimeoutMs: 1000, stallBackoffBaseMs: 0, mode: "native-collab" });
+  const watch = h.manager["watch"]; let now = Date.now(); watch["now"] = () => now;
+  if (consumed) { await h.manager.prompt("1", "first"); await idle(h.manager); await h.manager.prompt("1", "silent-hold"); }
+  else {
+    await h.manager.nativeCommand("1", "/swarm build");
+    // Barrier: let fixture's tools arrive, then simulate their completion and subsequent silence.
+    await h.client["request"]("test/trace", {}).promise;
+    h.manager.snapshot("1").turn!.activeTools.clear(); watch.setBusy(h.manager.snapshot("1").state.activeSessionId!, false);
+  }
+  now += 1000; watch.tick();
+  await until(() => prompts(h).some(blocks => blocks.some(b => b.type === "text" && b.text === continuationPrompt(1))));
+  await idle(h.manager);
+  assert.equal(pending(h.manager), consumed ? undefined : true);
+  await h.manager.prompt("1", "next");
+  assert.equal(promptText(h, prompts(h).length - 1), consumed ? "next" : builtin + "\n\nnext");
+});
+
+test("safe in-root symlink, UTF-8 byte limit and ENOTDIR missing behavior", t => {
+  const h = files(t), target = resolve(h.cwd, "rules.md"); writeFileSync(target, "safe rules"); symlinkSync(target, h.path);
+  assert.deepEqual(h.load(), { kind: "ok", text: "safe rules" });
+  writeFileSync(target, "a".repeat(MAX_BOT_INSTRUCTIONS_BYTES)); assert.equal(h.load().kind, "ok");
+  writeFileSync(target, "中".repeat(Math.ceil(MAX_BOT_INSTRUCTIONS_BYTES / 3))); assert.deepEqual(h.load(), { kind: "skipped" });
+  assert.deepEqual(loadCustomBotInstructions({ ...h.options, defaultCwd: target }), { kind: "missing" });
+});
+const unsafe = ["outside", "state", "state.tmp", ".env", ".ssh/id_ed25519", ".aws/credentials", "credentials.json", "private.pem",
+  "dangling", "directory", "fifo", "oversize", "nul"];
+for (const kind of unsafe) test("unsafe BOT.md skipped with closed log and builtin fallback: " + kind, async t => {
+  const h = setup(t, { sessionInstructions: true }), path = resolve(h.cwd, BOT_INSTRUCTIONS_FILENAME), logs: string[] = [];
+  t.mock.method(console, "log", (value: unknown) => logs.push(String(value)));
+  await h.manager.newSession("1");
+  if (kind === "directory") mkdirSync(path);
+  else if (kind === "fifo") execFileSync("mkfifo", [path]);
+  else if (kind === "oversize") writeFileSync(path, "x".repeat(MAX_BOT_INSTRUCTIONS_BYTES + 1));
+  else if (kind === "nul") writeFileSync(path, "DO_NOT_ECHO\0binary");
+  else {
+    const target = kind === "state" ? h.stateFile : kind === "state.tmp" ? h.stateFile + ".tmp" :
+      resolve(kind === "outside" ? h.root : h.cwd, kind);
+    if (kind === "outside") h.config.allowedCwdRoots = [h.cwd];
+    if (kind !== "state" && kind !== "dangling") { mkdirSync(dirname(target), { recursive: true }); writeFileSync(target, "DO_NOT_ECHO"); }
+    symlinkSync(target, path);
+  }
+  assert.deepEqual(loadCustomBotInstructions(instructionsOptions(h)), { kind: "skipped" });
+  assert.equal(buildSessionInstructions(instructionsOptions(h)).customSkipped, true);
+  await h.manager.prompt("1", "hello"); await idle(h.manager);
+  assert.equal(promptText(h), builtin + "\n\nhello");
+  assert.equal(logs.length, 1); const entry = JSON.parse(logs[0]!);
+  assert.deepEqual(Object.keys(entry).sort(), ["event", "time"]); assert.equal(entry.event, "bot_instructions_skipped");
+  assert.ok(!logs.join("").includes(h.root)); assert.ok(!logs.join("").includes("DO_NOT_ECHO"));
+  await h.manager.prompt("1", "next"); assert.equal(logs.length, 1);
+});
+test("sensitive raw BOT.md directory cannot be disguised by an innocuous canonical target", t => {
+  const h = files(t), sensitive = resolve(h.root, ".ssh"), target = resolve(h.cwd, "rules.md");
+  mkdirSync(sensitive); writeFileSync(target, "DO_NOT_ECHO"); symlinkSync(target, resolve(sensitive, BOT_INSTRUCTIONS_FILENAME));
+  assert.deepEqual(loadCustomBotInstructions({ ...h.options, defaultCwd: sensitive }), { kind: "skipped" });
+  assert.deepEqual(loadCustomBotInstructions({ ...h.options, stateFile: h.path }), { kind: "missing" });
+  writeFileSync(h.path, "DO_NOT_ECHO");
+  assert.deepEqual(loadCustomBotInstructions({ ...h.options, stateFile: h.path }), { kind: "skipped" });
+});
+test("safeLogs allows bot_instructions_skipped but strips arbitrary fields and journal prefix", () => {
+  assert.deepEqual(JSON.parse(safeLogs('host /private {"event":"bot_instructions_skipped","path":"/private","error":"DO_NOT_ECHO"}', 1)),
+    { event: "bot_instructions_skipped" });
+});
+
+function mockFs<K extends keyof typeof fs>(t: TestContext, key: K, implementation: typeof fs[K]) {
+  t.mock.method(fs, key, implementation as never); syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+}
+for (const replacement of ["symlink", "directory", "fifo", "regular", "parent-symlink"]) test("BOT.md TOCTOU before open fails closed: " + replacement, t => {
+  const h = files(t), outside = resolve(h.root, "outside"); mkdirSync(outside);
+  writeFileSync(h.path, "original"); writeFileSync(resolve(outside, BOT_INSTRUCTIONS_FILENAME), "DO_NOT_ECHO");
+  const open = fs.openSync;
+  mockFs(t, "openSync", ((name: fs.PathLike, flags: number, mode?: fs.Mode) => {
+    assert.ok(flags & fs.constants.O_NOFOLLOW); assert.ok(flags & fs.constants.O_NONBLOCK);
+    if (replacement === "parent-symlink") { renameSync(h.cwd, h.cwd + "-old"); symlinkSync(outside, h.cwd); }
+    else {
+      renameSync(h.path, h.path + "-old");
+      if (replacement === "symlink") symlinkSync(resolve(outside, BOT_INSTRUCTIONS_FILENAME), h.path);
+      if (replacement === "directory") mkdirSync(h.path);
+      if (replacement === "fifo") execFileSync("mkfifo", [h.path]);
+      if (replacement === "regular") writeFileSync(h.path, "DO_NOT_ECHO");
+    }
+    return open(name, flags, mode);
+  }) as typeof fs.openSync);
+  assert.deepEqual(h.load(), { kind: "skipped" });
+});
+test("canonical path recheck rejects ancestor symlink even when dev/ino stay identical", t => {
+  const h = files(t); writeFileSync(h.path, "DO_NOT_ECHO"); const open = fs.openSync;
+  mockFs(t, "openSync", ((name: fs.PathLike, flags: number, mode?: fs.Mode) => {
+    renameSync(h.cwd, h.cwd + "-old"); symlinkSync(h.cwd + "-old", h.cwd); return open(name, flags, mode);
+  }) as typeof fs.openSync);
+  assert.deepEqual(h.load(), { kind: "skipped" });
+});
+test("BOT.md post-open lstat catches path replacement", t => {
+  const h = files(t); writeFileSync(h.path, "original"); const stat = fs.fstatSync;
+  mockFs(t, "fstatSync", ((fd: number) => {
+    const result = stat(fd); renameSync(h.path, h.path + "-old"); writeFileSync(h.path, "DO_NOT_ECHO"); return result;
+  }) as typeof fs.fstatSync);
+  assert.deepEqual(h.load(), { kind: "skipped" });
+});
+for (const failure of ["read", "oversize", "nul", "none"]) test("fd read and safe close on every exit: " + failure, t => {
+  const h = files(t); writeFileSync(h.path, "safe"); const read = fs.readFileSync, close = fs.closeSync;
+  let descriptor: number | undefined, closed = 0;
+  mockFs(t, "readFileSync", ((fd: number) => {
+    assert.equal(typeof fd, "number"); descriptor = fd;
+    if (failure === "read") throw new Error("/private DO_NOT_ECHO");
+    if (failure === "oversize") return Buffer.alloc(MAX_BOT_INSTRUCTIONS_BYTES + 1, 65);
+    if (failure === "nul") return Buffer.from([0]);
+    return read(fd);
+  }) as typeof fs.readFileSync);
+  mockFs(t, "closeSync", ((fd: number) => { closed++; close(fd); }) as typeof fs.closeSync);
+  assert.deepEqual(h.load(), failure === "none" ? { kind: "ok", text: "safe" } : { kind: "skipped" });
+  assert.equal(closed, 1); assert.throws(() => fs.fstatSync(descriptor!));
+});
+test("unexpected lstat errors and close errors never expose native paths", t => {
+  const h = files(t); writeFileSync(h.path, "safe"); const close = fs.closeSync;
+  mockFs(t, "closeSync", ((fd: number) => { close(fd); throw new Error("/private DO_NOT_ECHO"); }) as typeof fs.closeSync);
+  assert.deepEqual(h.load(), { kind: "ok", text: "safe" });
+  mockFs(t, "lstatSync", (() => { throw Object.assign(new Error("/private DO_NOT_ECHO"), { code: "EACCES" }); }) as typeof fs.lstatSync);
+  assert.deepEqual(h.load(), { kind: "skipped" });
+});

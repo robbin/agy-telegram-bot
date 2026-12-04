@@ -4,12 +4,14 @@ import { z } from "zod";
 import type { Locale } from "../i18n.js";
 export interface ChatState {
   locale?: Locale;
+  sessionInstructionsPending?: boolean;
   activeSessionId?: string; activeSessionCwd?: string; defaultCwd: string;
   preferredModel?: string; preferredEffort?: string; preferredMode?: string; updatedAt: string;
 }
 export interface PersistedState { version: 1; chats: Record<string, ChatState> }
 const chatSchema = z.object({
   locale: z.enum(["zh", "en"]).optional(),
+  sessionInstructionsPending: z.boolean().optional(),
   activeSessionId: z.string().optional(), activeSessionCwd: z.string().optional(), defaultCwd: z.string(),
   preferredModel: z.string().optional(), preferredEffort: z.string().optional(), preferredMode: z.string().optional(),
   updatedAt: z.string(),
