@@ -86,6 +86,7 @@ For local development without building first, use `pnpm dev`.
 | `/status` | | View CLI version, ACP status, active session, model/effort/mode, task state, and context usage |
 | `/compact` | `[instructions]` | Pass `/compact` to the active session to compact context |
 | `/usage` | | Query Antigravity plan quota windows via `agy -p /usage --output-format json` |
+| `/send` | `<path> [\| caption]` | Fetch a local file or media (up to 50MB); read-only, including during a running turn |
 | `/help` | | Show command help and usage tips |
 
 Additional notes:
@@ -93,6 +94,22 @@ Additional notes:
 - Sending plain text while a task is running steers the active turn.
 - Other slash commands advertised by the active session via `available_commands_update` are passed through automatically.
 - Photos and `PNG`/`JPEG`/`WebP`/`GIF` documents up to 10MB are sent as image blocks; other files up to 10MB are saved with `0600` permissions under `<activeSessionCwd>/.telegram-uploads/` and referenced in the prompt.
+
+## Files from the Agent
+
+Use `/send <path> [| caption]` to fetch a local file without interrupting a running turn or suspending guarded stall recovery. Relative paths use the loaded session's cwd, otherwise the default cwd; absolute paths and `~/...` are supported.
+
+To return generated files automatically, ask the agent to put each directive on its own line in its final reply:
+
+```text
+[[send-file: reports/result.pdf | Optional caption]]
+```
+
+Only completed turns send files (at most 10 per turn); directives are removed from the displayed reply. Directives inside backtick/tilde code fences and ordinary Markdown links do not trigger uploads. This protocol is not injected into ordinary user prompts.
+
+Outbound files must be nonempty and at most 50MB. PNG/JPEG/WebP up to 10MB use photos (larger images use documents); MP3/M4A/OGG/WAV/FLAC/AAC use audio; all other formats, including GIF/SVG/PDF, use documents. Telegram 400 errors for photo/audio automatically fall back to a document once. Captions are plain text, limited to 1024 characters.
+
+Both channels enforce `ALLOWED_CWD_ROOTS` after symlink resolution, isolate the bridge state file and its temporary files, and block sensitive credential/config directories, dotenv files (except example/sample/template files), private keys, certificates and known credential filenames. Files are validated and read from an opened descriptor; Telegram receives only an in-memory buffer, never a host path. Failures show only a sanitized basename and category; logs contain neither filenames nor paths. This denylist is defense in depth, not content scanning or an OS sandbox; keep allowed roots narrow.
 
 ## Configuration
 

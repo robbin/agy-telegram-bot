@@ -9,6 +9,7 @@ import { TurnTracker, type ActiveTurn, type TurnOutcome } from "./turn-tracker.j
 import { parseQuestionForm, questionTextTarget, type PendingQuestion } from "./questions.js";
 import { UiError, UiErrorCode, documentPrompt, resolveLocale, type Locale, type CardStatus, type NoticeCode } from "../i18n.js";
 import { saveUpload, UPLOAD_FAILED } from "./uploads.js";
+import { prepareOutboundFile, type OutboundFile } from "./outbound-files.js";
 import { Recovery, type RecoveryOptions } from "./recovery.js";
 export type { PendingQuestion } from "./questions.js";
 
@@ -256,6 +257,15 @@ export class SessionManager {
       if (!name || (name !== "compact" && !r.availableCommands.has(name))) return false;
       this.startPrompt(r, text); return true;
     });
+  }
+  outboundBaseCwd(chatKey: string): string {
+    const r = this.runtime(chatKey);
+    return r.loaded && r.state.activeSessionCwd ? r.state.activeSessionCwd : r.state.defaultCwd;
+  }
+  prepareOutboundFile(chatKey: string, rawPath: string, caption?: string): OutboundFile {
+    // Read-only: no session acquisition, control queue or recovery invalidation.
+    return prepareOutboundFile(rawPath, { baseCwd: this.outboundBaseCwd(chatKey),
+      allowedRoots: this.config.allowedCwdRoots, stateFile: this.config.stateFile, caption });
   }
   document(chatKey: string, data: Buffer, name: string, mimeType: string, caption?: string): Promise<void> {
     this.userInput(chatKey);

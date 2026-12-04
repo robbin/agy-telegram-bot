@@ -5,6 +5,8 @@ import type { SessionInfo } from "../acp/types.js";
 import type { SessionManager, PendingApproval, PendingQuestion, BridgeEvent } from "../bridge/session-manager.js";
 import { log, redact } from "../logger.js";
 import { ProgressRenderer } from "./progress-renderer.js";
+import { OutboundFileError, parseOutboundRequest, safeOutboundFilename, type OutboundFileRequest, type OutboundFileErrorCode } from "../bridge/outbound-files.js";
+import { sendOutboundFile } from "./outbound.js";
 import { telegramRetry, splitText, formatContextUsage } from "./formatter.js";
 import { queryUsage, formatUsageResult, type UsageResult } from "../acp/usage.js";
 import { AttachmentError, downloadAttachment, imagePrompt, IMAGE_MIME_TYPES, type AttachmentSource } from "./attachments.js";
@@ -38,6 +40,28 @@ export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> &
   };
   const send = async (chatKey: string, text: string, keyboard?: InlineKeyboard) => telegramRetry(() =>
     bot.api.sendMessage(chatKey, text, { reply_markup: keyboard }));
+  const outboundReasons = {
+    invalidPath: "outboundInvalidPath", notFound: "outboundNotFound", notFile: "outboundNotFile",
+    notAllowed: "outboundNotAllowed", blocked: "outboundBlocked", empty: "outboundEmpty", tooLarge: "outboundTooLarge",
+  } as const satisfies Record<OutboundFileErrorCode, MessageKey>;
+  const sendFiles = async (chatKey: string, requests: OutboundFileRequest[], truncated: number) => {
+    for (const request of requests) {
+      try {
+        const file = manager.prepareOutboundFile(chatKey, request.rawPath, request.caption);
+        await sendOutboundFile(bot.api, chatKey, file);
+      } catch (error) {
+        const blocked = error instanceof OutboundFileError;
+        log(blocked ? "outbound_file_blocked" : "telegram_error");
+        const reason = blocked && Object.hasOwn(outboundReasons, error.code) ? outboundReasons[error.code] : "outboundSendFailed";
+        try {
+          await send(chatKey, tr(chatKey, "outboundError", {
+            label: safeOutboundFilename(request.rawPath), reason: tr(chatKey, reason),
+          }));
+        } catch { log("telegram_error"); } // Even a failed error notice must not stop the remaining files.
+      }
+    }
+    if (truncated > 0) await send(chatKey, tr(chatKey, "outboundTruncated", { count: truncated }));
+  };
   const updateApproval = async (approval: PendingApproval) => {
     if (!approval.messageId) return;
     await telegramRetry(() => bot.api.editMessageText(approval.chatId, approval.messageId!,
@@ -100,6 +124,7 @@ export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> &
         send: async (text, mode) => (await bot.api.sendMessage(e.chatKey, text, { parse_mode: mode })).message_id,
         edit: async (messageId, text, mode) => { await bot.api.editMessageText(e.chatKey, messageId, text, { parse_mode: mode }); },
         typing: async () => { await bot.api.sendChatAction(e.chatKey, "typing"); },
+        sendFiles: (requests, truncated) => sendFiles(e.chatKey, requests, truncated),
       }, e.turn, 1500, () => manager.locale(e.chatKey)));
     } else if (e.kind === "turn-update") renderers.get(id)?.update(e.turn);
     else {
@@ -148,6 +173,11 @@ export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> &
         id + st("separator") + (s.options.find(o => o.id === id)?.currentValue ?? missing)).join("\n") });
   };
   bot.command("help", safe(ctx => reply(ctx, help(manager.locale(key(ctx))))));
+  bot.command("send", safe(async ctx => {
+    const body = argument(ctx);
+    if (!body) { await reply(ctx, ct(ctx, "sendUsage")); return; }
+    await sendFiles(key(ctx), [parseOutboundRequest(body)], 0);
+  }));
   bot.command("compact", safe(async ctx => {
     const arg = argument(ctx);
     await manager.prompt(key(ctx), "/compact" + (arg ? " " + arg : ""));

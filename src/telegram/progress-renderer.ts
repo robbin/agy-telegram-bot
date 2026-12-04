@@ -1,4 +1,5 @@
 import { log, redact } from "../logger.js";
+import { extractOutboundFiles, type OutboundFileRequest } from "../bridge/outbound-files.js";
 import { turnText, type ActiveTurn, type TurnOutcome } from "../bridge/turn-tracker.js";
 import { sendFormatted, splitText, telegramError, telegramRetry } from "./formatter.js";
 import { t, type Locale } from "../i18n.js";
@@ -6,6 +7,7 @@ export interface ProgressPort {
   send(text: string, parseMode?: "HTML"): Promise<number>;
   edit(messageId: number, text: string, parseMode?: "HTML"): Promise<void>;
   typing?(): Promise<void>;
+  sendFiles?: (requests: OutboundFileRequest[], truncated: number) => Promise<void>;
 }
 export class ProgressRenderer {
   private messageId?: number;
@@ -48,7 +50,7 @@ export class ProgressRenderer {
         turn.pendingApprovals.size ? t(locale, "waitingApproval") : tools.length ? tools.join("\n") : t(locale, turn.thoughtChars ? "thinking" : "processing");
       const steer = turn.steerCount ? t(locale, "steerProgress", { count: turn.steerCount }) : "";
       // Partial Markdown is deliberately rendered as plain text.
-      await this.render(status + steer + "\n\n" + turnText(turn).slice(-3200), false);
+      await this.render(status + steer + "\n\n" + extractOutboundFiles(turnText(turn)).text.slice(-3200), false);
     }).catch(() => { log("telegram_error"); }).finally(() => { this.flushing = false; });
   }
   private async render(text: string, formatted: boolean): Promise<void> {
@@ -78,15 +80,18 @@ export class ProgressRenderer {
     if (this.typingTimer) clearInterval(this.typingTimer);
     this.work = this.work.then(async () => {
       const text = turnText(turn);
+      const outbound = outcome === "completed" ? extractOutboundFiles(text) : undefined;
       const locale = this.locale(), status = t(locale, outcome === "failed" && turn.failureKind === "overloaded" ? "failedOverloaded" :
         outcome === "failed" && turn.failureKind === "rate_limited" ? "failedRateLimited" : outcome);
-      const result = outcome === "completed" ? text || status : status + (text ? "\n\n" + text : "");
+      const result = outbound ? (outbound.text.trim() ? outbound.text : outbound.requests.length
+        ? t(locale, "outboundCompleted", { count: outbound.requests.length }) : status) : status + (text ? "\n\n" + text : "");
       const chunks = splitText(result);
       if (chunks.length === 1 && chunks[0]!.length <= 3800) await this.render(chunks[0]!, true);
       else {
         await this.render(t(locale, "progressSummary", { status, seconds: Math.max(0, Math.round((Date.now() - turn.startedAt) / 1000)), chunks: chunks.length }), false);
         for (const chunk of chunks) await sendFormatted(chunk, (body, mode) => this.port.send(body, mode));
       }
+      if (outbound && (outbound.requests.length || outbound.truncated)) await this.port.sendFiles?.(outbound.requests, outbound.truncated);
     }).catch(() => { log("telegram_error"); });
     return this.work;
   }

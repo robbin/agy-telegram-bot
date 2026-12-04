@@ -8,7 +8,7 @@
 
 - [ ] 后台异步任务与 turn 外结果主动推送
   - 支持将后台长任务完成后的异步输出主动推送到 Telegram，避免必须用户再次发消息才能看到结果。
-- [ ] 文件与媒体反向回传（Agent -> Telegram）
+- [x] 文件与媒体反向回传（Agent -> Telegram）
   - 支持 Agent 将本机生成的产物直接发送到 Telegram，而不仅返回本地路径；按类型区分发送（图片用 `sendPhoto` 预览，文档/PDF 用 `sendDocument`，音频用 `sendAudio`）。
   - 严格复用路径白名单（`ALLOWED_CWD_ROOTS`）与敏感文件拦截，防止误发凭据或工作区外文件。
 - [x] 上游不稳定容错与可选静默自动恢复

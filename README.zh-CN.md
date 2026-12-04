@@ -86,6 +86,7 @@ pnpm start
 | `/status` | | 查看 CLI 版本、ACP 连接、当前会话、模型/档位/模式、任务状态与上下文占用 |
 | `/compact` | `[说明]` | 向当前会话发送 `/compact` 压缩上下文 |
 | `/usage` | | 通过 `agy -p /usage --output-format json` 查询账号模型额度 |
+| `/send` | `<path> [\| caption]` | 拉取本地文件或媒体（最大 50MB）；只读操作，运行中也可使用 |
 | `/help` | | 查看全部命令与使用说明 |
 
 补充说明：
@@ -93,6 +94,22 @@ pnpm start
 - 任务运行中直接发送普通文字即可插话纠偏（steer）。
 - 除内置命令外，当前会话通过 `available_commands_update` 公布的原生斜杠命令会自动透传给 `agy`。
 - 图片及 `PNG`/`JPEG`/`WebP`/`GIF` 图片文档（10MB 以内）会直接以 image block 发送；其他 10MB 以内文件会以 `0600` 权限保存到 `<activeSessionCwd>/.telegram-uploads/` 并在提示中附带路径供 Agent 读取。
+
+## Agent 文件回传
+
+使用 `/send <path> [| caption]` 拉取本地文件，不打断正在运行的任务，也不暂停静默自动恢复。相对路径以已加载会话的 cwd 为基准，否则使用默认 cwd；支持绝对路径和 `~/...`。
+
+需要自动回传生成文件时，请要求 Agent 在最终回复中为每个文件单独输出一行指令：
+
+```text
+[[send-file: reports/result.pdf | 可选说明]]
+```
+
+仅成功完成的 turn 会发送文件，每轮最多 10 个；展示正文时移除指令行。反引号或波浪线围栏代码块内的指令、普通 Markdown 链接均不会触发发送。桥接器不会将协议注入用户的普通 prompt。
+
+出站文件必须非空且不超过 50MB。10MB 内的 PNG/JPEG/WebP 按照片发送，超过 10MB 改发文档；MP3/M4A/OGG/WAV/FLAC/AAC 按音频发送；其余格式（含 GIF/SVG/PDF）均按文档发送。照片或音频遇到 Telegram 400 错误时，自动降级为文档重试一次。说明使用纯文本，最多 1024 字符。
+
+两条通道均在解析符号链接后校验 `ALLOWED_CWD_ROOTS`，隔离桥接状态文件及其临时文件，并拦截敏感凭据/配置目录、dotenv 文件（example/sample/template 模板除外）、私钥、证书和已知凭据文件名。从已打开的 fd 校验并读取文件，只将内存 Buffer 交给 Telegram，不传宿主机路径。失败提示仅显示安全 basename 和分类原因，日志不含文件名或路径。黑名单属于纵深防护，不是内容扫描或系统沙箱，请尽量缩小白名单范围。
 
 ## 环境变量配置
 
