@@ -63,6 +63,11 @@
   - session/new 发送前预留迟到清理名额，pending 与迟到记录合计最多 256 项，满载拒绝新请求、不淘汰旧记录；取消后全部迟到响应均关闭孤儿会话；后台工具状态独立于文本缓冲，512 项上限溢出后 fail-closed。
   - Telegram 全链路停机 signal、dispose 总截止 5 秒；出站每聊天 64／全局 512 项背压，丢弃 best-effort 中间态、拒绝普通溢出。七项组合反例均由离线回归覆盖。
   - 补齐双语授权 UI、闭环日志与离线安全／竞态／调度回归；零新增 npm 依赖。
+- [x] Paseo / 通用 ACP 共享大脑代理（`dist/acp-proxy.js`）
+  - 提供零 Telegram 依赖的透明 stdio ACP 代理入口（兼容官方 `agy` 的 `--version`、`-p /usage --output-format json` 与 `acp` 契约），可与 `better-paseo-antigravity-custom` 搭配，实现「共享大脑、独立会话」。
+  - 拆分 `channel: "acp"` 通道指令：仅新会话首条普通消息注入 `BOT.md`、`MEMORY.md`、跨目录技能索引与历史检索指引，不含 Telegram 文件回传与 Cron 说明；`session/load`、斜杠命令与 `[System Auto-Recovery]` 跳过注入。
+  - 支持双向脱敏写入共享 `history/YYYY-MM.jsonl`（默认 `chatKey: "paseo"`，取消／错误标为 `partial`）；子进程环境始终剔除 Telegram 凭据，代理日志严格走 `stderr`，退出及信号触发 POSIX 进程组回收。
+  - 补齐 28 项离线回归测试及中英双语配置文档。
 
 ## P2：多场景扩展
 
