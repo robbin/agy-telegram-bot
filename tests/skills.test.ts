@@ -27,7 +27,7 @@ test("AUTO_SEED_SKILL_MANAGER defaults true, validates strictly, and loadConfig 
   const home = temp(t), env = { TELEGRAM_BOT_TOKEN: "offline", TELEGRAM_ALLOWED_USER_IDS: "1" };
   const load = (value?: string, readOnly = true) => loadConfig({ ...env, ...(value === undefined ? {} : { AUTO_SEED_SKILL_MANAGER: value }) }, home, { readOnly });
   assert.equal(load().autoSeedSkillManager, true); assert.equal(load("false").autoSeedSkillManager, false);
-  assert.equal(existsSync(resolve(home, ".agy-telegram-bot")), false);
+  assert.equal(existsSync(resolve(home, ".wanda/workspace")), false);
   const config = load("true", false); assert.equal(config.autoSeedSkillManager, true);
   assert.equal(existsSync(resolve(config.defaultCwd, ".agents")), false);
   for (const value of ["", "TRUE", "1", " false "]) assert.throws(() => load(value));

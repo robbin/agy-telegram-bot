@@ -1,5 +1,6 @@
 node_modules/
 dist/
+release/
 .env
 .env.*
 !.env.example
@@ -9,4 +10,4 @@ tests/.tmp-*/
 DESIGN.md
 scripts/*.plist
 scripts/*.plist.example
-!scripts/com.example.agy-telegram-bot.plist.example
+!scripts/com.example.wanda.plist.example

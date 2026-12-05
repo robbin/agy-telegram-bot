@@ -1,4 +1,6 @@
-# AGY Telegram Bot 演进清单（TODO）
+# Wanda 演进清单（TODO）
+
+项目原名 `agy-telegram-bot`，已更名为 Wanda，并支持 `~/.wanda` 独立安装与无 `pnpm` 的 `wanda` CLI。
 
 基于当前稳定的 `Telegram 私聊 <-> agy acp` 轻量桥接架构，逐步将其演进为轻量、可控、开源友好的个人 AI Bot。
 

@@ -71,10 +71,10 @@ test("brain configuration is Telegram-free, isolated, read-only when requested; 
   const config = loadBrainConfig({ DEFAULT_CWD: fresh, TELEGRAM_BOT_TOKEN: "", TELEGRAM_ALLOWED_USER_IDS: "invalid" }, h.root, { readOnly: true });
   assert.equal(config.proxySource, "paseo"); assert.equal(config.historyArchiveEnabled, true);
   assert.equal(config.autoSeedSkillManager, true); assert.equal(config.agyBinary, "agy");
-  assert.equal(config.stateFile, resolve(h.root, ".config/agy-telegram-bot/state.json"));
+  assert.equal(config.stateFile, resolve(h.root, ".wanda/state/state.json"));
   assert.deepEqual(config.allowedCwdRoots, [h.root]); assert.equal(existsSync(fresh), false);
   const defaults = loadBrainConfig({}, h.root, { readOnly: true });
-  assert.equal(defaults.defaultCwd, resolve(h.root, ".agy-telegram-bot"));
+  assert.equal(defaults.defaultCwd, resolve(h.root, ".wanda/workspace"));
   for (const extra of [{ ACP_PROXY_SOURCE: "../bad" }, { ACP_PROXY_SOURCE: "x".repeat(33) },
     { HISTORY_ARCHIVE_ENABLED: "yes" }, { AUTO_SEED_SKILL_MANAGER: "0" }, { AGY_BINARY: "" },
     { STATE_FILE: resolve(fresh, "state.json") }, { ALLOWED_CWD_ROOTS: h.other }]) {

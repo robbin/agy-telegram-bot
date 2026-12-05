@@ -102,7 +102,7 @@ test("state file and temporary siblings are isolated even through aliases", t =>
 test("sensitive filenames and directory segments are blocked case-insensitively, including symlinks", t => {
   const h = files(t);
   const names = [".env", ".env.local", ".ENV.production", ".ssh/id_rsa", ".gnupg/export.txt", ".aws/credentials", ".kube/settings",
-    ".docker/data", ".config/gh/hosts.yml", ".config/gcloud/data", ".config/agy-telegram-bot/data", ".git/config", ".gemini/config/data",
+    ".docker/data", ".config/gh/hosts.yml", ".config/gcloud/data", ".config/wanda/data", ".config/agy-telegram-bot/data", ".wanda/state/data", ".git/config", ".gemini/config/data",
     ".npmrc", ".pypirc", ".netrc", ".git-credentials", ".pgpass", "authorized_keys", "known_hosts", "id_rsa", "id_rsa2", "id_ed25519.backup",
     "id_ecdsa", "id_dsa.old", "server.PEM", "private.key", "cert.p12", "cert.pfx", "store.jks", "db.kdbx", "private.ppk",
     "oauth_creds.json", "application_default_credentials.json", "credentials.json", "token.json", "secrets.json", "secrets.yml", "secrets.yaml",

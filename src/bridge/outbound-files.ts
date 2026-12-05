@@ -84,7 +84,8 @@ export function extractOutboundFiles(text: string): { text: string; requests: Ou
 export function isSensitivePath(path: string): boolean {
   const parts = path.toLowerCase().split("/"), name = parts.at(-1)!;
   if (parts.some(p => [".ssh", ".gnupg", ".aws", ".kube", ".docker"].includes(p))) return true;
-  if (parts.some((p, i) => (p === ".config" && ["gh", "gcloud", "agy-telegram-bot"].includes(parts[i + 1] ?? "")) ||
+  if (parts.some((p, i) => (p === ".config" && ["gh", "gcloud", "wanda", "agy-telegram-bot"].includes(parts[i + 1] ?? "")) ||
+    (p === ".wanda" && parts[i + 1] === "state") ||
     ([".git", ".gemini"].includes(p) && parts[i + 1] === "config"))) return true;
   if (/^\.env(?:\.|$)/.test(name) && !/\.(example|sample|template)$/.test(name)) return true;
   if ([".npmrc", ".pypirc", ".netrc", ".git-credentials", ".pgpass", "authorized_keys", "known_hosts",

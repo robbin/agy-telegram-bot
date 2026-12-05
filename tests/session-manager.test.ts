@@ -248,11 +248,11 @@ test("configuration fails closed; auto-mkdir default; state/cwd symlink and trav
   const root = temp(t);
   const env = { TELEGRAM_BOT_TOKEN: "test-only-token", TELEGRAM_ALLOWED_USER_IDS: "1, 2" };
   const c = loadConfig(env, root);
-  assert.equal(c.defaultCwd, resolve(root, ".agy-telegram-bot")); assert.ok(statSync(c.defaultCwd).isDirectory());
-  assert.equal(c.stateFile, resolve(root, ".config/agy-telegram-bot/state.json"));
+  assert.equal(c.defaultCwd, resolve(root, ".wanda/workspace")); assert.ok(statSync(c.defaultCwd).isDirectory());
+  assert.equal(c.stateFile, resolve(root, ".wanda/state/state.json"));
   for (const ids of ["", "0", "-1", "NaN", "1,", "9007199254740993"])
     assert.throws(() => loadConfig({ ...env, TELEGRAM_ALLOWED_USER_IDS: ids }, root), /配置无效|白名单 ID/);
-  assert.throws(() => loadConfig({ ...env, STATE_FILE: "~/.agy-telegram-bot/state.json" }, root), { name: "UiError", code: UiErrorCode.CwdContainsState });
+  assert.throws(() => loadConfig({ ...env, STATE_FILE: "~/.wanda/workspace/state.json" }, root), { name: "UiError", code: UiErrorCode.CwdContainsState });
   const protectedDir = resolve(root, "protected"); mkdirSync(protectedDir);
   const file = resolve(protectedDir, "state.json"); writeFileSync(file, "{}");
   const alias = resolve(root, "alias"); symlinkSync(protectedDir, alias);
@@ -271,9 +271,9 @@ test("state store atomically replaces without leaking preferences into workspace
   assert.throws(() => new StateStore(file), /拒绝覆盖/); assert.equal(readFileSync(file, "utf8"), "{broken");
 });
 test("launchd example sends stdout and stderr to the specified log without loading it", () => {
-  const plist = readFileSync(resolve("scripts/com.example.agy-telegram-bot.plist.example"), "utf8");
+  const plist = readFileSync(resolve("scripts/com.example.wanda.plist.example"), "utf8");
   for (const key of ["StandardOutPath", "StandardErrorPath"]) {
-    assert.ok(plist.includes("<key>" + key + "</key><string>/Users/YOUR_USER/Library/Logs/agy-telegram-bot.log</string>"));
+    assert.ok(plist.includes("<key>" + key + "</key><string>/Users/YOUR_USER/Library/Logs/wanda.log</string>"));
   }
 });
 test("minimum agy version >=1.5.15, future majors allowed, malformed/pre-release baseline rejected", () => {

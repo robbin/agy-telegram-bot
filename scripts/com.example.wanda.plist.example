@@ -2,22 +2,22 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>Label</key><string>com.example.agy-telegram-bot</string>
+  <key>Label</key><string>com.example.wanda</string>
   <!-- Replace /path/to/node with a persistent Node.js >=24 executable path
        (avoid transient shell-session paths). Keep secrets in .env (chmod 600). -->
   <key>ProgramArguments</key>
   <array>
     <string>/path/to/node</string>
-    <string>--env-file=/path/to/agy-telegram-bot/.env</string>
-    <string>/path/to/agy-telegram-bot/dist/index.js</string>
+    <string>--env-file=/Users/YOUR_USER/.wanda/.env</string>
+    <string>/Users/YOUR_USER/.wanda/app/dist/index.js</string>
   </array>
-  <key>WorkingDirectory</key><string>/path/to/agy-telegram-bot</string>
+  <key>WorkingDirectory</key><string>/Users/YOUR_USER/.wanda/app</string>
   <key>EnvironmentVariables</key>
   <dict>
     <key>PATH</key><string>/Users/YOUR_USER/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
   </dict>
-  <key>StandardOutPath</key><string>/Users/YOUR_USER/Library/Logs/agy-telegram-bot.log</string>
-  <key>StandardErrorPath</key><string>/Users/YOUR_USER/Library/Logs/agy-telegram-bot.log</string>
+  <key>StandardOutPath</key><string>/Users/YOUR_USER/Library/Logs/wanda.log</string>
+  <key>StandardErrorPath</key><string>/Users/YOUR_USER/Library/Logs/wanda.log</string>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>ThrottleInterval</key><integer>10</integer>

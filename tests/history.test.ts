@@ -139,7 +139,7 @@ test("symlinked state targets inside cwd also violate isolation", t => {
   const link = resolve(h.root, "state-link"); symlinkSync(state, link);
   appendHistory({ ...h.options, stateFile: link }, h.entry); safeFailure(output); assert.equal(existsSync(h.directory), false);
 });
-for (const name of [".ssh/work", ".aws/work", ".config/agy-telegram-bot/work", ".env/work", "credentials.json/work", "state.json.backup/work"]) {
+for (const name of [".ssh/work", ".aws/work", ".config/wanda/work", ".config/agy-telegram-bot/work", ".wanda/state/work", ".env/work", "credentials.json/work", "state.json.backup/work"]) {
   test("checks sensitive and state-prefix paths at every ancestor: " + name, t => {
     const h = fixture(t), cwd = resolve(h.root, name), output = logs(t); mkdirSync(cwd, { recursive: true });
     const options = { ...h.options, defaultCwd: cwd, allowedRoots: [h.root], stateFile: resolve(h.root, "state.json") };

@@ -5,10 +5,10 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseEnv } from "node:util";
-import { loadConfig, type Config } from "../config.js";
+import { canonicalPath, loadConfig, type Config } from "../config.js";
 import { checkAgyVersion } from "../index.js";
 
-const commands = ["doctor", "install", "uninstall", "restart", "status", "logs"] as const;
+const commands = ["doctor", "install", "uninstall", "start", "stop", "restart", "status", "logs"] as const;
 type Command = typeof commands[number];
 export interface Options {
   command: Command; label?: string; node?: string; envFile?: string; logFile?: string;
@@ -26,7 +26,7 @@ export function validateLabel(label: string): string {
 }
 export function parseArgs(args: string[]): Options {
   const command = args[0] as Command;
-  if (!commands.includes(command)) fail("Expected command: doctor, install, uninstall, restart, status or logs.");
+  if (!commands.includes(command)) fail("Expected command: doctor, install, uninstall, start, stop, restart, status or logs.");
   const options: Options = { command, lines: 50, dryRun: false };
   const seen = new Set<string>();
   for (let i = args[1] === "--" ? 2 : 1; i < args.length; i++) {
@@ -221,7 +221,7 @@ function systemdQuote(value: string, exec = false): string {
 export function renderSystemdUnit(o: RenderOptions): string {
   validateRender(o);
   return `[Unit]
-Description=AGY Telegram Bot
+Description=Wanda
 After=network-online.target
 Wants=network-online.target
 
@@ -287,10 +287,15 @@ export async function runService(args: string[], deps = createDependencies()): P
     const o = parseArgs(args);
     if (!["darwin", "linux"].includes(deps.platform)) fail("Unsupported platform: only macOS (launchd) and Linux (systemd --user) are supported.");
     const mac = deps.platform === "darwin";
-    const label = validateLabel(o.label ?? (mac ? "com.agy-telegram-bot.service" : "agy-telegram-bot"));
+    const label = validateLabel(o.label ?? (mac ? "com.wanda.service" : "wanda"));
     const unit = label.endsWith(".service") ? label : label + ".service";
     const expand = (p: string) => resolve(deps.cwd, p === "~" ? deps.home : p.startsWith("~/") ? resolve(deps.home, p.slice(2)) : p);
-    const envFile = expand(o.envFile ?? resolve(deps.repoRoot, ".env"));
+    const wandaHome = deps.env.WANDA_HOME?.trim() ? expand(deps.env.WANDA_HOME.trim()) : resolve(deps.home, ".wanda");
+    const repoEnv = resolve(deps.repoRoot, ".env"), homeEnv = resolve(wandaHome, ".env");
+    const isFile = (path: string) => { try { return deps.fs.statSync(path).isFile(); } catch { return false; } };
+    const defaultEnvFile = canonicalPath(deps.repoRoot) === canonicalPath(resolve(wandaHome, "app"))
+      ? homeEnv : (isFile(repoEnv) ? repoEnv : isFile(homeEnv) ? homeEnv : repoEnv);
+    const envFile = expand(o.envFile ?? deps.env.WANDA_ENV_FILE?.trim() ?? defaultEnvFile);
     const logFile = expand(o.logFile ?? resolve(deps.home, "Library/Logs", label + ".log"));
     const target = mac ? resolve(deps.home, "Library/LaunchAgents", label + ".plist")
       : resolve(deps.home, ".config/systemd/user", unit);
@@ -324,7 +329,6 @@ export async function runService(args: string[], deps = createDependencies()): P
       } catch { return fail("Configuration or STATE_FILE / DEFAULT_CWD isolation invalid (values suppressed)."); }
     };
     const distEntry = resolve(deps.repoRoot, "dist/index.js");
-    const isFile = (path: string) => { try { return deps.fs.statSync(path).isFile(); } catch { return false; } };
     const report = (level: "OK" | "WARN" | "FAIL", message: string) => {
       output.push(`[${level}] ${message}`); if (level === "FAIL") exitCode = 1;
     };
@@ -334,7 +338,7 @@ export async function runService(args: string[], deps = createDependencies()): P
         report(node.supported ? "OK" : "FAIL", "Node.js >= 24 executable/version check");
         report(node.persistent ? "OK" : "WARN", "Node path persistence" + (node.persistent ? "" : "; use --node /path/to/persistent/node before install"));
       } catch { report("FAIL", "Node executable check failed"); }
-      report(isFile(distEntry) ? "OK" : "FAIL", "Build artifact dist/index.js (run pnpm build if missing)");
+      report(isFile(distEntry) ? "OK" : "FAIL", "Build artifact dist/index.js (run pnpm build or wanda update if missing)");
       report(parsed ? "OK" : "FAIL", ".env readable");
       if (parsed) report((deps.fs.statSync(envFile).mode & 0o077) ? "WARN" : "OK", ".env permissions; recommended chmod 600");
       let c: Config | undefined;
@@ -401,6 +405,17 @@ export async function runService(args: string[], deps = createDependencies()): P
       else deps.fs.rmSync(target, { force: true });
       if (!mac) plan("systemctl", ["--user", "daemon-reload"]);
       output.push("[OK] Uninstall " + (o.dryRun ? "plan only" : "completed; .env, state.json and logs retained"));
+    } else if (o.command === "start") {
+      if (!o.dryRun && !isFile(target)) fail("User service is not installed; run install first.");
+      if (mac) {
+        plan("launchctl", ["bootstrap", domain, target], true);
+        plan("launchctl", ["kickstart", service]);
+      } else plan("systemctl", ["--user", "start", unit]);
+      output.push("[OK] Start " + (o.dryRun ? "plan only" : "requested"));
+    } else if (o.command === "stop") {
+      if (mac) plan("launchctl", ["bootout", service], true);
+      else plan("systemctl", ["--user", "stop", unit]);
+      output.push("[OK] Stop " + (o.dryRun ? "plan only" : "requested"));
     } else if (o.command === "restart") {
       if (mac) plan("launchctl", ["kickstart", "-k", service]);
       else plan("systemctl", ["--user", "restart", unit]);

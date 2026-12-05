@@ -1,20 +1,32 @@
-# AGY Telegram Bot
+# Wanda
 
 English | [简体中文](./README.zh-CN.md)
 
-Chat with Google Antigravity right from Telegram.
+Local shared-brain daemon and Telegram bridge for the official Google Antigravity CLI (`agy acp`) — formerly `agy-telegram-bot`.
 
-`agy-telegram-bot` is a lightweight bridge between Telegram private chats and the official Google Antigravity CLI (`agy acp`) running on your always-on computer. Instead of opening a web dashboard or installing another app, you can message your personal Telegram bot from your phone or any device to use your Antigravity / Gemini subscription remotely.
+Wanda runs on your always-on macOS or Linux machine and connects your signed-in official `agy` CLI to Telegram private chats, scheduled tasks, and an ACP proxy so other ACP hosts (such as Paseo) share the same `BOT.md`, `MEMORY.md`, skills, and monthly conversation history.
 
 No public server, no reverse proxy, no extra API keys, and no unofficial protocols.
 
 ## How It Works
 
 ```text
-Telegram (Phone / Desktop)  <-- long polling -->  agy-telegram-bot (Local)  <-- stdio ACP -->  Official agy CLI
+Telegram (Phone / Desktop)  <-- long polling -->  Wanda (~/.wanda)   <-- stdio ACP -->  Official agy CLI
+Paseo / other ACP hosts     <-- stdio        -->  wanda acp-proxy    <-- stdio ACP -->  Official agy CLI
 ```
 
 - Runs on any always-on macOS or Linux machine where `agy` is installed and signed in.
+- Everything installs neatly under `~/.wanda/` with strict isolation between credentials/state and the agent workspace—no `pnpm` or source checkout needed for daily operation:
+
+```text
+~/.wanda/
+├── app/            # Standalone runtime (dist + minimal production dependencies)
+├── bin/wanda       # CLI launcher (symlinked into ~/.local/bin/wanda)
+├── .env            # Credentials and config (0600, isolated from workspace)
+├── state/          # Protected bridge state (state.json, cron-state.json, 0700)
+└── workspace/      # Default agent workspace (BOT.md, MEMORY.md, history/, schedules.json, .agents/skills/)
+```
+
 - Connects outbound to Telegram via long polling—nothing needs to be exposed to the public internet.
 - Talks strictly to the unmodified official `agy acp` (and `agy -p /usage`) interface; it never reads Google OAuth credentials or private Antigravity databases.
 
@@ -34,43 +46,61 @@ Telegram (Phone / Desktop)  <-- long polling -->  agy-telegram-bot (Local)  <-- 
 ## Requirements
 
 - An always-on macOS or Linux computer
-- Node.js >= 24 and pnpm (via Corepack)
+- Node.js >= 24 (`pnpm` is only needed when developing or building from source)
 - Official Google Antigravity CLI (`agy >= 1.5.15`), already signed in on that machine (`agy --version` to verify)
 - A Telegram bot token from `@BotFather`
 - Your numeric Telegram user ID (for example via `@userinfobot`)
 
 ## Quick Start
 
-1. Clone the repository and install dependencies:
+### Option 1: One-line install into `~/.wanda` (Recommended)
+
+1. Run the installer (downloads a SHA-256-verified prebuilt release archive when available, or falls back to building from source):
 
 ```sh
-git clone https://github.com/robbin/agy-telegram-bot.git
-cd agy-telegram-bot
-pnpm install --frozen-lockfile
+curl -fsSL https://raw.githubusercontent.com/robbin/wanda/main/install.sh | bash
 ```
 
-2. Create your `.env` file and restrict permissions:
+If you already cloned the repository locally, install from your checkout directly:
 
 ```sh
-cp .env.example .env
-chmod 600 .env
+bash install.sh --local .
 ```
 
-Edit `.env` and fill in the two required fields:
-
-```env
-TELEGRAM_BOT_TOKEN=123456:replace-with-your-bot-token
-TELEGRAM_ALLOWED_USER_IDS=123456789
-```
-
-3. Build and start:
+2. Initialize configuration (creates isolated directories and a `0600` `~/.wanda/.env`, prompting for `TELEGRAM_BOT_TOKEN` and `TELEGRAM_ALLOWED_USER_IDS`):
 
 ```sh
-pnpm build
-pnpm start
+wanda init
+```
+
+3. Verify your setup and install the background service:
+
+```sh
+wanda doctor
+wanda install
+wanda status
+```
+
+Or run in the foreground first:
+
+```sh
+wanda run
 ```
 
 4. Open Telegram, find your bot in a private chat, and send `/help` or `/status`.
+
+### Option 2: Run from a source checkout (Development)
+
+```sh
+git clone https://github.com/robbin/wanda.git
+cd wanda
+pnpm install --frozen-lockfile
+cp .env.example .env
+chmod 600 .env
+# Edit .env and fill in TELEGRAM_BOT_TOKEN and TELEGRAM_ALLOWED_USER_IDS
+pnpm build
+pnpm start
+```
 
 For local development without building first, use `pnpm dev`.
 
@@ -146,7 +176,7 @@ New sessions automatically receive the built-in Telegram channel and file-delive
 
 Completed turns and settled background async outputs can send files (at most 10 per turn/output batch); `[[send-file: ...]]` directives are removed from the displayed reply. Directives inside backtick/tilde code fences and ordinary Markdown links do not trigger uploads. Use filesystem paths, not `file://` URLs.
 
-Optionally maintain `<DEFAULT_CWD>/BOT.md` (by default `~/.agy-telegram-bot/BOT.md`) for persona, style and behavior rules. The bridge reads it from the configured default directory, never a per-chat `/cwd` or `/new <path>` directory. It is injected together with the built-in protocol as a frozen snapshot at the first ordinary message (text, photos, documents or batches); later edits take effect in the next new session, not the current one. The bridge does not create or modify this file.
+Optionally maintain `<DEFAULT_CWD>/BOT.md` (by default `~/.wanda/workspace/BOT.md`) for persona, style and behavior rules. The bridge reads it from the configured default directory, never a per-chat `/cwd` or `/new <path>` directory. It is injected together with the built-in protocol as a frozen snapshot at the first ordinary message (text, photos, documents or batches); later edits take effect in the next new session, not the current one. The bridge does not create or modify this file.
 
 `BOT.md` is limited to 32 KiB (32768 bytes), normalized from UTF-8 with optional BOM and CRLF/CR line endings. Missing or blank files silently fall back to the built-in protocol. Resolved paths must stay inside `ALLOWED_CWD_ROOTS`; both raw and resolved paths must pass the same sensitive-path and state-file checks as outbound files. Only regular files are read through a validated descriptor, with symlink/race checks and NUL-byte rejection. Unsafe or unreadable files are skipped without blocking conversation; only `bot_instructions_skipped` is logged, without paths or content. In-root symlinks to safe regular files are supported.
 
@@ -223,12 +253,14 @@ Create `<DEFAULT_CWD>/schedules.json` only after reviewing and confirming the fu
 
 ## Paseo / generic ACP shared-brain proxy
 
-Use `dist/acp-proxy.js` as an official-CLI-compatible entry point: independent ACP sessions share `BOT.md`, `MEMORY.md`, `.agents/skills/` and monthly `history/YYYY-MM.jsonl` under `DEFAULT_CWD`. It never opens the Telegram state file or requires Telegram credentials.
+Use `wanda acp-proxy` (or `dist/acp-proxy.js` directly) as an official-CLI-compatible entry point: independent ACP sessions share `BOT.md`, `MEMORY.md`, `.agents/skills/` and monthly `history/YYYY-MM.jsonl` under `DEFAULT_CWD`. It never opens the Telegram state file or requires Telegram credentials.
 
 ```sh
-pnpm build
-node dist/acp-proxy.js --env-file /absolute/path/to/brain.env acp --disable-telemetry
-# Convenience for terminal use: pnpm acp-proxy --env-file /absolute/path/to/brain.env acp
+# Standalone install (auto-loads ~/.wanda/.env when present)
+wanda acp-proxy acp --disable-telemetry
+# Or point to a dedicated brain.env
+wanda acp-proxy --env-file /absolute/path/to/brain.env acp --disable-telemetry
+# Direct from source checkout: node dist/acp-proxy.js --env-file /absolute/path/to/brain.env acp --disable-telemetry
 ```
 
 Example `brain.env` (no Telegram credentials needed):
@@ -243,7 +275,7 @@ AUTO_SEED_SKILL_MANAGER=true
 ACP_PROXY_SOURCE=paseo
 ```
 
-Defaults match the bot: `~/.agy-telegram-bot`, `~/.config/agy-telegram-bot/state.json`, allowed roots `[home]`, binary `agy`, history and skill seeding enabled. `STATE_FILE` is only an isolation guard and must be outside the brain directory. `ACP_PROXY_SOURCE` defaults to `paseo`; use 1–32 letters, digits, dots, underscores or hyphens for the archive's `chatKey`. `--env-file` overrides `AGY_BOT_ENV_FILE`; explicitly defined environment variables (including empty strings) win over file values. Both Telegram environment keys are always removed before spawning the CLI.
+Defaults match the bot: `~/.wanda/workspace`, `~/.wanda/state/state.json`, allowed roots `[home]`, binary `agy`, history and skill seeding enabled. `STATE_FILE` is only an isolation guard and must be outside the brain directory. `ACP_PROXY_SOURCE` defaults to `paseo`; use 1–32 letters, digits, dots, underscores or hyphens for the archive's `chatKey`. `--env-file` overrides `WANDA_ENV_FILE` (with backward compatibility for `AGY_BOT_ENV_FILE`); explicitly defined environment variables (including empty strings) win over file values. Both Telegram environment keys are always removed before spawning the CLI.
 
 With a plugin version registering `better-paseo-antigravity-custom`, manually merge this example into your Paseo configuration, replacing absolute paths:
 
@@ -252,11 +284,10 @@ With a plugin version registering `better-paseo-antigravity-custom`, manually me
   "agents": {
     "providers": {
       "better-paseo-antigravity-custom": {
-        "label": "Antigravity · Shared Brain",
+        "label": "Antigravity · Wanda Shared Brain",
         "command": [
-          "/absolute/path/to/node",
-          "/absolute/path/to/agy-telegram-bot/dist/acp-proxy.js",
-          "--env-file", "/absolute/path/to/brain.env",
+          "/Users/YOUR_USER/.local/bin/wanda",
+          "acp-proxy",
           "acp", "--disable-telemetry"
         ]
       }
@@ -265,7 +296,7 @@ With a plugin version registering `better-paseo-antigravity-custom`, manually me
 }
 ```
 
-Do not add `extends: "acp"` to this plugin provider override. Reload Paseo after manually configuring it. For other ACP hosts, use the same executable and argument array. Launch Node directly, not through `pnpm`, whose script banners can contaminate protocol stdout. Keep `--env-file` before `acp`: the plugin retains that prefix for `--version` and `-p /usage --output-format json` probes. Non-ACP calls pass through without validating or creating the brain directory; exit codes/signals are preserved. Point `AGY_BINARY` to the real official CLI, never back to this proxy.
+Pass `"--env-file", "/absolute/path/to/brain.env"` before `"acp"` if you want a separate env file, or invoke `["/absolute/path/to/node", "/Users/YOUR_USER/.wanda/app/dist/acp-proxy.js", ...]` directly. Do not add `extends: "acp"` to this plugin provider override. Reload Paseo after manually configuring it. For other ACP hosts, use the same executable and argument array. Do not launch through `pnpm`, whose script banners can contaminate protocol stdout. Keep `--env-file` before `acp`: the plugin retains that prefix for `--version` and `-p /usage --output-format json` probes. Non-ACP calls pass through without validating or creating the brain directory; exit codes/signals are preserved. Point `AGY_BINARY` to the real official CLI, never back to this proxy.
 
 Only a new session's first ordinary prompt receives shared-brain instructions; `session/load`, slash commands and `[System Auto-Recovery]` prompts are not injected. Commands/recovery inputs and history replay are not archived. User originals and live assistant text are archived with session cwd and existing secret redaction; cancelled/error replies are marked `partial`. Set `HISTORY_ARCHIVE_ENABLED=false` to disable writes. The proxy adds no Telegram file directives or scheduling instructions; custom `BOT.md` content is still included unchanged.
 
@@ -287,9 +318,9 @@ All environment variables are documented in [`.env.example`](./.env.example):
 | `CRON_MAX_CONCURRENCY` | `1` | Simultaneous isolated tasks, integer 1–3; excess work queues FIFO |
 | `AUTO_SEED_SKILL_MANAGER` | `true` | Seed the built-in Bot skill manager at startup if absent; only `true` / `false`, never overwrite |
 | `CONTEXT_WARN_PERCENT` | `75` | Context reminder threshold: integer 50–95, or `0` to disable |
-| `DEFAULT_CWD` | `~/.agy-telegram-bot` | Default agent workspace directory (auto-created with `0700`) |
+| `DEFAULT_CWD` | `~/.wanda/workspace` | Default agent workspace directory (auto-created with `0700`) |
 | `ALLOWED_CWD_ROOTS` | *(empty)* | Comma-separated allowed root directories; empty defaults to your home directory |
-| `STATE_FILE` | `~/.config/agy-telegram-bot/state.json` | Persisted chat state (session ID, preferences, locale), kept isolated from any workspace |
+| `STATE_FILE` | `~/.wanda/state/state.json` | Persisted chat state (session ID, preferences, locale), kept isolated from any workspace |
 | `AGY_BINARY` | `agy` | Path to the official `agy` binary (use an absolute path under `launchd` / `systemd`) |
 | `AGY_PROCESS_PER_SESSION` | `true` | Passes `--process-per-session` to `agy acp` |
 | `CANCEL_TIMEOUT_MS` | `5000` | Fallback timeout before forcibly resetting a wedged backend after `/cancel` |
@@ -307,64 +338,77 @@ This is a best-effort safety instruction, not an exactly-once execution guarante
 
 ## Keep It Running
 
-### Deployment and operations CLI
+### `wanda` operations CLI (no `pnpm` required)
 
-Run from the repository after configuring `.env` (`chmod 600 .env`) and installing/authenticating `agy` locally. Set `AGY_BINARY` in `.env` to a persistent absolute path. Node.js >= 24 is required; no extra packages or root privileges are needed.
+Configure `~/.wanda/.env` (`chmod 600`) via `wanda init`, sign in to `agy` locally, and set `AGY_BINARY` in `.env` to a persistent absolute path. Then run any of these global commands (also available as `wanda gateway <cmd>` or `wanda service <cmd>`). Node.js >= 24 is required; no extra packages or root privileges are needed.
 
 ```sh
-pnpm build
-pnpm service:doctor
-pnpm service:install --dry-run
-pnpm service:install
-pnpm service:status
-pnpm service:restart
-pnpm service:logs --lines 50
-pnpm service:uninstall --dry-run
-pnpm service:uninstall
+wanda doctor
+wanda install --dry-run
+wanda install
+wanda status
+wanda start
+wanda stop
+wanda restart
+wanda logs -n 50
+wanda update
+wanda uninstall --dry-run
+wanda uninstall
 ```
 
-`install` writes and starts a user service (replacing/reloading the selected label on macOS); `uninstall` stops/removes it but preserves `.env`, state and logs. Restart interrupts active bot tasks. Do not run two services for the same bot token.
+`install` writes and starts a user service (replacing/reloading the selected label on macOS); `start` and `stop` control an installed service; `update` refreshes `~/.wanda/app` in place while keeping `.env`, `state/`, and `workspace/` untouched (and restarts a running service automatically); `uninstall` stops/removes the service while preserving `.env`, state, workspace and logs. Restart interrupts active bot tasks. Do not run two services for the same bot token.
 
-- macOS defaults: label `com.agy-telegram-bot.service`, configuration `~/Library/LaunchAgents/<label>.plist`, logs `~/Library/Logs/<label>.log`. Run in the logged-in desktop user's GUI session.
-- Linux defaults: unit `agy-telegram-bot.service`, configuration `~/.config/systemd/user/<unit>`. Uses `systemctl --user` and `journalctl --user`, not system-wide services; a running user manager/session bus is required. Continued operation after logout may require an administrator to enable lingering for your user; the CLI does not change that policy.
-- `--label <name>` selects the service for every command (letters/digits first, then letters/digits/dots/underscores/hyphens, at most 128 characters). On Linux the `.service` suffix is optional. When adopting an existing manual installation, use its exact label consistently; the old macOS example uses `com.example.agy-telegram-bot`, not the CLI default.
+- macOS defaults: label `com.wanda.service`, configuration `~/Library/LaunchAgents/<label>.plist`, logs `~/Library/Logs/<label>.log`. Run in the logged-in desktop user's GUI session.
+- Linux defaults: unit `wanda.service`, configuration `~/.config/systemd/user/<unit>`. Uses `systemctl --user` and `journalctl --user`, not system-wide services; a running user manager/session bus is required. Continued operation after logout may require an administrator to enable lingering for your user; the CLI does not change that policy.
+- `--label <name>` selects the service for every command (letters/digits first, then letters/digits/dots/underscores/hyphens, at most 128 characters). On Linux the `.service` suffix is optional. When adopting an existing manual or legacy `agy-telegram-bot` installation, use its exact label consistently or uninstall the old service first.
 - `--node /absolute/path/to/node` overrides the executable. Symlinks are resolved and known fnm default aliases are tried when necessary. Installation refuses Node < 24 or unresolved transient paths (`fnm_multishells`, `.cache`, `/tmp`, `/var/folders`). Inspect the dry-run after upgrading/removing a Node version, then reinstall to update the pinned path.
-- `--env-file <path>` defaults to the repository's `.env`; `--log-file <path>` overrides the macOS log path (use it for both install and logs). File overrides support absolute paths, paths relative to your terminal directory, and `~/...`. `--lines <n>` defaults to 50 and accepts 1–1000.
-- Every command accepts `--dry-run`: no writes or service-manager/journal calls. Install still validates the build and configuration; doctor/install may execute the selected Node's read-only `--version` probe. Doctor dry-run skips the agy probe and defers the service query.
+- `--env-file <path>` defaults to `~/.wanda/.env` for standalone installs (or the repository `.env` inside a source checkout); `--log-file <path>` overrides the macOS log path (use it for both install and logs). File overrides support absolute paths, paths relative to your terminal directory, and `~/...`. `-n` / `--lines <n>` defaults to 50 and accepts 1–1000.
+- Every service command accepts `--dry-run`: no writes or service-manager/journal calls. Install still validates the build and configuration; doctor/install may execute the selected Node's read-only `--version` probe. Doctor dry-run skips the agy probe and defers the service query.
 
 ```sh
-pnpm service:install --label com.example.agy-telegram-bot --node /path/to/persistent/node --dry-run
-pnpm service:status --label com.example.agy-telegram-bot
+wanda install --label com.example.wanda --node /path/to/persistent/node --dry-run
+wanda status --label com.example.wanda
 ```
 
 `doctor` is read-only and works before building: it checks the selected Node, local `agy >= 1.5.15`, build artifact, dotenv configuration and permissions, workspace/state isolation, existing state permissions, and service configuration/status. It does not create the workspace, contact Telegram, or verify account login. `[FAIL]` returns exit code 1; only `[OK]`/`[WARN]` returns 0. Missing/unloaded services and overly broad file permissions are warnings, so it can be used before installation.
 
 Credentials remain exclusively in `.env`, referenced with `--env-file=...`, never embedded in service files. External command errors/output are not echoed verbatim: status shows only a summary, and logs retain only known structured bot events (time/event/PID/count/attempt), suppressing all other text and fields. Probes and manager commands use a minimal environment without credentials or `NODE_OPTIONS`.
 
-The `pnpm` commands use the existing development dependency `tsx`, so doctor needs no prebuild. After building, the same CLI works without `tsx`, e.g. `node dist/ops/service.js doctor` or `node dist/ops/service.js install --dry-run`.
+Inside a source checkout, `pnpm service:doctor`, `pnpm service:install`, `pnpm service:start`, `pnpm service:stop`, `pnpm service:restart`, `pnpm service:status`, `pnpm service:logs`, and `pnpm service:uninstall` remain available for development.
+
+### Migrating from `agy-telegram-bot`
+
+If you previously deployed `agy-telegram-bot` with default paths and service labels:
+
+1. Stop and remove the legacy service so two processes do not poll the same bot token:
+   - macOS: `launchctl bootout gui/$(id -u)/com.agy-telegram-bot.service` (or your custom label) and remove the old plist.
+   - Linux: `systemctl --user disable --now agy-telegram-bot.service`.
+2. Install Wanda: `curl -fsSL https://raw.githubusercontent.com/robbin/wanda/main/install.sh | bash` (or `bash install.sh --local .`).
+3. Copy your existing `.env` to `~/.wanda/.env` (`chmod 600 ~/.wanda/.env`) and update `DEFAULT_CWD=~/.wanda/workspace` and `STATE_FILE=~/.wanda/state/state.json` (or keep explicit paths). If moving data into `~/.wanda/`, copy `BOT.md`, `MEMORY.md`, `schedules.json`, `history/`, and `.agents/` from `~/.agy-telegram-bot/` to `~/.wanda/workspace/`, and `state.json` (plus `cron-state.json`) from `~/.config/agy-telegram-bot/` to `~/.wanda/state/`.
+4. Run `wanda doctor && wanda install`.
 
 ### macOS (`launchd`) manual template
 
-A generic template is provided at [`scripts/com.example.agy-telegram-bot.plist.example`](./scripts/com.example.agy-telegram-bot.plist.example).
+A generic template is provided at [`scripts/com.example.wanda.plist.example`](./scripts/com.example.wanda.plist.example).
 
-1. Copy the template to `~/Library/LaunchAgents/com.example.agy-telegram-bot.plist`.
-2. Replace `/path/to/node` with a persistent Node.js >= 24 path (do not use an ephemeral shell-manager symlink), replace `/path/to/agy-telegram-bot` and `YOUR_USER`, and set `AGY_BINARY` to the absolute path of `agy` in `.env`.
+1. Copy the template to `~/Library/LaunchAgents/com.example.wanda.plist`.
+2. Replace `/path/to/node` with a persistent Node.js >= 24 path (do not use an ephemeral shell-manager symlink), replace `YOUR_USER`, and set `AGY_BINARY` to the absolute path of `agy` in `~/.wanda/.env`.
 3. Validate and load it:
 
 ```sh
-plutil -lint ~/Library/LaunchAgents/com.example.agy-telegram-bot.plist
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.example.agy-telegram-bot.plist
+plutil -lint ~/Library/LaunchAgents/com.example.wanda.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.example.wanda.plist
 ```
 
 Tip for macOS users: running the bot via a local desktop session or `launchd` avoids SSH session Keychain locking issues during `agy` authentication.
 
 ### Linux (`systemd`)
 
-For manual deployment, copy [`scripts/agy-telegram-bot.service.example`](./scripts/agy-telegram-bot.service.example) to `~/.config/systemd/user/agy-telegram-bot.service`. Replace `/path/to/node`, `/path/to/agy-telegram-bot` and `/home/YOUR_USER/...` with persistent absolute paths; quote/escape paths containing special characters (the CLI handles this automatically). Set `AGY_BINARY` to the absolute path of `agy` in `.env`. Then run:
+For manual deployment, copy [`scripts/wanda.service.example`](./scripts/wanda.service.example) to `~/.config/systemd/user/wanda.service`. Replace `/path/to/node` and `/home/YOUR_USER/...` with persistent absolute paths; quote/escape paths containing special characters (the CLI handles this automatically). Set `AGY_BINARY` to the absolute path of `agy` in `~/.wanda/.env`. Then run:
 
 ```sh
 systemctl --user daemon-reload
-systemctl --user enable --now agy-telegram-bot.service
+systemctl --user enable --now wanda.service
 ```
 
 The template restarts on failure after 10 seconds, allows 15 seconds to stop, and sends stdout/stderr to the user journal. It never embeds credentials.
@@ -382,6 +426,7 @@ The template restarts on failure after 10 seconds, allows 15 seconds to stop, an
 pnpm typecheck
 pnpm build
 pnpm test
+pnpm release:pack   # package standalone runtime tarball into release/wanda-v<version>.tar.gz
 ```
 
 All tests run offline using the local mock ACP fixture (`tests/fixture-acp.mjs`) and injected operations runners with temporary directories. No external network calls, account quota usage, real user service directories or service managers are involved.

@@ -186,7 +186,7 @@ export class AcpProxy {
 }
 
 export function parseProxyArgs(args: string[], env: NodeJS.ProcessEnv = process.env): { forwardArgs: string[]; mergedEnv: NodeJS.ProcessEnv } {
-  let envFile = env.AGY_BOT_ENV_FILE;
+  let envFile = env.WANDA_ENV_FILE ?? env.AGY_BOT_ENV_FILE;
   const forwardArgs: string[] = [];
   for (let i = 0; i < args.length; i++) {
     if (args[i] !== "--env-file") { forwardArgs.push(args[i]!); continue; }

@@ -1,20 +1,30 @@
-# AGY Telegram Bot
+# Wanda
 
 [English](./README.md) | 简体中文
 
-直接在 Telegram 里使用你的 Google Antigravity。
+面向官方 Google Antigravity CLI（`agy acp`）的本地共享大脑与 Telegram 桥接守护层（原名 `agy-telegram-bot`）。
 
-`agy-telegram-bot` 是一个轻量级的 Telegram 私聊 ↔ 官方 Google Antigravity CLI（`agy acp`）本地桥接器。无需打开网页仪表板或额外安装客户端，只要在一台常开的电脑上安装并登录官方 `agy`、运行这个小工具，你就能在手机或任意设备的 Telegram 里随时发消息，远程使用你的 Antigravity 与 Gemini 订阅套餐。
-
-无需公网服务器，无需反向代理，无需额外 API Key，也不依赖任何非官方私有协议。
+Wanda 是一个轻量级的本机 Agent 守护与桥接工具：无需打开网页仪表板、无需公网服务器、无需反向代理、无需额外 API Key，也不依赖任何非官方私有协议。只要在一台常开的 macOS 或 Linux 电脑上登录官方 `agy` 并装好 Wanda，你就可以在手机或任意设备的 Telegram 里随时对话、管理会话、接收定时任务与后台推送，并通过 ACP Proxy 让 Paseo 等其他 ACP 客户端共享同一份 `BOT.md`、`MEMORY.md`、技能与月度对话归档。
 
 ## 工作原理
 
 ```text
-Telegram（手机 / 桌面端） <-- 长轮询 --> agy-telegram-bot（本机） <-- stdio ACP --> 官方 agy CLI
+Telegram（手机 / 桌面端） <-- 长轮询 --> Wanda（~/.wanda） <-- stdio ACP --> 官方 agy CLI
+Paseo / 其他 ACP 宿主     <-- stdio  --> wanda acp-proxy   <-- stdio ACP --> 官方 agy CLI
 ```
 
 - 部署在任意一台常开的 macOS 或 Linux 电脑上，直接复用本机已登录的官方 `agy`。
+- 运行程序、配置、隔离状态与 Agent 工作区统一收口在 `~/.wanda/` 下，日常使用无需 `pnpm` 或源码目录：
+
+```text
+~/.wanda/
+├── app/            # 独立运行时（dist + 最小生产依赖）
+├── bin/wanda       # CLI 入口（同时软链到 ~/.local/bin/wanda）
+├── .env            # 凭据与配置（0600，与工作区隔离）
+├── state/          # 受保护桥接状态（state.json、cron-state.json，0700）
+└── workspace/      # 默认 Agent 工作目录（BOT.md、MEMORY.md、history/、schedules.json、.agents/skills/）
+```
+
 - 通过 Telegram 长轮询对外拉取消息，不需要公网 IP、域名或开放端口。
 - 仅调用未修改的官方 `agy acp`（以及 `agy -p /usage`）接口，不读取 Google OAuth 凭据，也不碰私有数据库。
 
@@ -34,43 +44,61 @@ Telegram（手机 / 桌面端） <-- 长轮询 --> agy-telegram-bot（本机） 
 ## 运行前提
 
 - 一台保持开机的 macOS 或 Linux 电脑
-- Node.js >= 24 与 pnpm（由 Corepack 提供）
+- Node.js >= 24（独立安装不需要 `pnpm`；仅从源码开发或构建时需要 `pnpm`）
 - 已安装并在终端完成登录的官方 Google Antigravity CLI（`agy >= 1.5.15`，可用 `agy --version` 验证）
 - 一个通过 `@BotFather` 创建的 Telegram Bot Token
 - 你自己的 Telegram 数字 User ID（例如通过 `@userinfobot` 获取）
 
 ## 快速开始
 
-1. 克隆仓库并安装依赖：
+### 方式一：一键安装到 `~/.wanda`（推荐）
+
+1. 执行安装脚本（优先下载带 SHA-256 校验的预构建 Release，若暂无 Release 自动回退源码构建）：
 
 ```sh
-git clone https://github.com/robbin/agy-telegram-bot.git
-cd agy-telegram-bot
-pnpm install --frozen-lockfile
+curl -fsSL https://raw.githubusercontent.com/robbin/wanda/main/install.sh | bash
 ```
 
-2. 创建 `.env` 并收紧文件权限：
+如果已经克隆了本地仓库，也可以直接离线／本地安装：
 
 ```sh
-cp .env.example .env
-chmod 600 .env
+bash install.sh --local .
 ```
 
-编辑 `.env`，填写两个必填项：
-
-```env
-TELEGRAM_BOT_TOKEN=123456:替换为你的BotToken
-TELEGRAM_ALLOWED_USER_IDS=123456789
-```
-
-3. 构建并启动：
+2. 初始化配置（创建隔离目录和 `0600` 权限的 `~/.wanda/.env`，引导填写 `TELEGRAM_BOT_TOKEN` 和 `TELEGRAM_ALLOWED_USER_IDS`）：
 
 ```sh
-pnpm build
-pnpm start
+wanda init
+```
+
+3. 自检并安装后台常驻服务：
+
+```sh
+wanda doctor
+wanda install
+wanda status
+```
+
+或者先在前台试跑：
+
+```sh
+wanda run
 ```
 
 4. 打开 Telegram 找到你的 Bot，在私聊中发送 `/help` 或 `/status` 即可开始使用。
+
+### 方式二：从源码目录开发运行
+
+```sh
+git clone https://github.com/robbin/wanda.git
+cd wanda
+pnpm install --frozen-lockfile
+cp .env.example .env
+chmod 600 .env
+# 编辑 .env 填写 TELEGRAM_BOT_TOKEN 与 TELEGRAM_ALLOWED_USER_IDS
+pnpm build
+pnpm start
+```
 
 本地调试可直接运行 `pnpm dev`。
 
@@ -146,7 +174,7 @@ pnpm start
 
 成功完成的 turn 和结算后的后台异步输出均支持通过 `[[send-file: ...]]` 自动回传文件，每轮/每批输出最多 10 个；展示正文时移除指令行。反引号或波浪线围栏代码块内的指令、普通 Markdown 链接均不会触发发送。请使用文件系统路径，不使用 `file://` URL。
 
-可选维护 `<DEFAULT_CWD>/BOT.md`（默认 `~/.agy-telegram-bot/BOT.md`），定义人设、沟通风格与行为边界。桥接器始终从配置的默认目录读取，不跟随单聊 `/cwd` 或 `/new <path>` 切目录。规则与内置协议在首条普通消息（文字、图片、文档或批次）中作为冻结快照注入一次；之后修改文件只在下一个新会话生效，当前会话不重新加载。桥接器不会创建或修改此文件。
+可选维护 `<DEFAULT_CWD>/BOT.md`（默认 `~/.wanda/workspace/BOT.md`），定义人设、沟通风格与行为边界。桥接器始终从配置的默认目录读取，不跟随单聊 `/cwd` 或 `/new <path>` 切目录。规则与内置协议在首条普通消息（文字、图片、文档或批次）中作为冻结快照注入一次；之后修改文件只在下一个新会话生效，当前会话不重新加载。桥接器不会创建或修改此文件。
 
 `BOT.md` 上限为 32 KiB（32768 字节），按 UTF-8 解码，去除可选 BOM 并规范化 CRLF/CR 换行。缺失或空白文件静默回退到内置协议。符号链接解析后的路径须位于 `ALLOWED_CWD_ROOTS` 内，原始路径与解析后的路径均须通过与出站文件相同的敏感路径和状态文件拦截；仅通过校验后的 fd 读取普通文件，防护符号链接/文件替换竞争并拒绝 NUL 字节。不安全或不可读文件安全跳过，不影响对话；只记录 `bot_instructions_skipped`，不记录路径或内容。允许根目录内指向安全普通文件的符号链接。
 
@@ -223,12 +251,14 @@ Bot 专属技能固定放在 `<DEFAULT_CWD>/.agents/skills/<name>/SKILL.md`，�
 
 ## Paseo / 通用 ACP 共享大脑代理
 
-`dist/acp-proxy.js` 提供兼容官方 CLI 契约的入口：ACP 会话上下文独立，共享 `DEFAULT_CWD` 下的 `BOT.md`、`MEMORY.md`、`.agents/skills/` 和月度 `history/YYYY-MM.jsonl`。不要求 Telegram 凭据，也不打开 Telegram 状态文件。
+`wanda acp-proxy`（底层入口 `dist/acp-proxy.js`）提供兼容官方 CLI 契约的代理：ACP 会话上下文独立，共享 `DEFAULT_CWD` 下的 `BOT.md`、`MEMORY.md`、`.agents/skills/` 和月度 `history/YYYY-MM.jsonl`。不要求 Telegram 凭据，也不打开 Telegram 状态文件。
 
 ```sh
-pnpm build
-node dist/acp-proxy.js --env-file /absolute/path/to/brain.env acp --disable-telemetry
-# 终端调用快捷方式：pnpm acp-proxy --env-file /absolute/path/to/brain.env acp
+# 独立安装后可直接调用（自动读取 ~/.wanda/.env）
+wanda acp-proxy acp --disable-telemetry
+# 或显式指定独立的 brain.env
+wanda acp-proxy --env-file /absolute/path/to/brain.env acp --disable-telemetry
+# 源码目录直接运行：node dist/acp-proxy.js --env-file /absolute/path/to/brain.env acp --disable-telemetry
 ```
 
 `brain.env` 示例（无需 Telegram 凭据）：
@@ -243,7 +273,7 @@ AUTO_SEED_SKILL_MANAGER=true
 ACP_PROXY_SOURCE=paseo
 ```
 
-默认值与 Bot 一致：大脑目录 `~/.agy-telegram-bot`，状态路径 `~/.config/agy-telegram-bot/state.json`，允许根目录 `[home]`，二进制 `agy`，归档与技能种子均开启。`STATE_FILE` 只作隔离校验，必须位于大脑目录之外。`ACP_PROXY_SOURCE` 默认为 `paseo`，作为归档的 `chatKey`，限 1–32 个字母、数字、点、下划线或短横线。`--env-file` 优先于 `AGY_BOT_ENV_FILE`；显式环境变量（含空字符串）优先于文件值。启动子进程前始终删除两个 Telegram 环境变量。
+默认值与 Bot 一致：大脑目录 `~/.wanda/workspace`，状态路径 `~/.wanda/state/state.json`，允许根目录 `[home]`，二进制 `agy`，归档与技能种子均开启。`STATE_FILE` 只作隔离校验，必须位于大脑目录之外。`ACP_PROXY_SOURCE` 默认为 `paseo`，作为归档的 `chatKey`，限 1–32 个字母、数字、点、下划线或短横线。`--env-file` 优先于 `WANDA_ENV_FILE`（并向后兼容 `AGY_BOT_ENV_FILE`）；显式环境变量（含空字符串）优先于文件值。启动子进程前始终删除两个 Telegram 环境变量。
 
 使用已注册 `better-paseo-antigravity-custom` 的插件版本时，可手动把以下示例合并到 Paseo 配置，替换为自己的绝对路径：
 
@@ -252,11 +282,10 @@ ACP_PROXY_SOURCE=paseo
   "agents": {
     "providers": {
       "better-paseo-antigravity-custom": {
-        "label": "Antigravity · 共享大脑",
+        "label": "Antigravity · Wanda 共享大脑",
         "command": [
-          "/absolute/path/to/node",
-          "/absolute/path/to/agy-telegram-bot/dist/acp-proxy.js",
-          "--env-file", "/absolute/path/to/brain.env",
+          "/Users/YOUR_USER/.local/bin/wanda",
+          "acp-proxy",
           "acp", "--disable-telemetry"
         ]
       }
@@ -265,7 +294,7 @@ ACP_PROXY_SOURCE=paseo
 }
 ```
 
-不要为该插件 Provider 覆写添加 `extends: "acp"`。手动配置后重载 Paseo；其他 ACP 宿主使用同一可执行文件和参数数组。宿主应直接运行 Node，不要通过 `pnpm`，以免脚本横幅污染协议 stdout。`--env-file` 放在 `acp` 前，插件探测 `--version` 和 `-p /usage --output-format json` 时会保留此前缀。非 ACP 调用原样透传参数、退出码与信号，不校验或创建大脑目录。`AGY_BINARY` 必须指向真正的官方 CLI，不能指回代理自身。
+如需指定独立环境文件，可在 `acp` 前追加 `"--env-file", "/absolute/path/to/brain.env"`，或继续直接指向 `["/absolute/path/to/node", "/Users/YOUR_USER/.wanda/app/dist/acp-proxy.js", ...]`。不要为该插件 Provider 覆写添加 `extends: "acp"`。手动配置后重载 Paseo；其他 ACP 宿主使用同一可执行文件和参数数组。宿主不要通过 `pnpm` 启动，以免脚本横幅污染协议 stdout。`--env-file` 放在 `acp` 前，插件探测 `--version` 和 `-p /usage --output-format json` 时会保留此前缀。非 ACP 调用原样透传参数、退出码与信号，不校验或创建大脑目录。`AGY_BINARY` 必须指向真正的官方 CLI，不能指回代理自身。
 
 仅新会话的首条普通消息注入共享大脑指令；`session/load` 恢复、斜杠命令和 `[System Auto-Recovery]` 不注入。命令／恢复提示与历史回放不归档；普通用户原文和实时助手正文带会话 cwd 归档并复用已有脱敏，取消／错误回复标为 `partial`。设 `HISTORY_ARCHIVE_ENABLED=false` 可关闭写入。代理内置指令不含 Telegram 文件回传或定时任务说明，但自定义 `BOT.md` 内容仍原样包含。
 
@@ -287,9 +316,9 @@ ACP_PROXY_SOURCE=paseo
 | `CRON_MAX_CONCURRENCY` | `1` | 隔离任务并发上限，整数 1–3；超出 FIFO 排队 |
 | `AUTO_SEED_SKILL_MANAGER` | `true` | 启动时仅在缺失时种下 Bot 元技能，只允许 `true` / `false`，绝不覆盖 |
 | `CONTEXT_WARN_PERCENT` | `75` | 上下文提醒阈值：整数 50–95，或 `0` 关闭 |
-| `DEFAULT_CWD` | `~/.agy-telegram-bot` | 默认 Agent 工作目录（启动时以 `0700` 自动创建） |
+| `DEFAULT_CWD` | `~/.wanda/workspace` | 默认 Agent 工作目录（启动时以 `0700` 自动创建） |
 | `ALLOWED_CWD_ROOTS` | 空 | 允许切换的工作目录根路径（逗号分隔）；留空默认限制在当前用户家目录内 |
-| `STATE_FILE` | `~/.config/agy-telegram-bot/state.json` | 桥接状态文件（会话 ID、偏好配置、语言记忆），与工作目录强制隔离 |
+| `STATE_FILE` | `~/.wanda/state/state.json` | 桥接状态文件（会话 ID、偏好配置、语言记忆），与工作目录强制隔离 |
 | `AGY_BINARY` | `agy` | 官方 `agy` 可执行文件路径（在 `launchd` / `systemd` 下建议填绝对路径） |
 | `AGY_PROCESS_PER_SESSION` | `true` | 启动 `agy acp` 时附带 `--process-per-session` |
 | `CANCEL_TIMEOUT_MS` | `5000` | 发送 `/cancel` 后的兜底超时时间（毫秒），超时后强制重置后端进程 |
@@ -307,64 +336,79 @@ ACP_PROXY_SOURCE=paseo
 
 ## 后台常驻部署
 
-### 部署与运维 CLI
+### `wanda` 运维 CLI（无需 `pnpm`）
 
-先配置 `.env`（`chmod 600 .env`），在本机安装并登录 `agy`，将 `.env` 中的 `AGY_BINARY` 设为持久的绝对路径，再从仓库运行以下命令。需要 Node.js >= 24，无需额外依赖或 root 权限。
+先通过 `wanda init` 配置 `~/.wanda/.env`（`chmod 600`），在本机安装并登录 `agy`，将 `.env` 中的 `AGY_BINARY` 设为持久的绝对路径，再直接运行以下全局命令（同时也支持 `wanda gateway <命令>` 与 `wanda service <命令>` 别名）。需要 Node.js >= 24，无需额外依赖或 root 权限。
 
 ```sh
-pnpm build
-pnpm service:doctor
-pnpm service:install --dry-run
-pnpm service:install
-pnpm service:status
-pnpm service:restart
-pnpm service:logs --lines 50
-pnpm service:uninstall --dry-run
-pnpm service:uninstall
+wanda doctor
+wanda install --dry-run
+wanda install
+wanda status
+wanda start
+wanda stop
+wanda restart
+wanda logs -n 50
+wanda update
+wanda uninstall --dry-run
+wanda uninstall
 ```
 
-`install` 写入并启动用户服务（macOS 会替换并重新加载指定 label）；`uninstall` 停止并移除服务，但保留 `.env`、状态文件和日志。重启会中断正在进行的 Bot 任务。同一个 Bot Token 不应同时运行两个服务。
+`install` 写入并启动用户服务（macOS 会替换并重新加载指定 label）；`start` / `stop` 启停已安装的服务；`update` 原地更新 `~/.wanda/app` 并自动保留 `.env`、`state/` 和 `workspace/`（服务正在运行时会自动重启）；`uninstall` 停止并移除服务，同样保留配置、状态、工作区和日志。重启会中断正在进行的任务。同一个 Bot Token 不应同时运行两个服务。
 
-- macOS 默认 label 为 `com.agy-telegram-bot.service`，配置位于 `~/Library/LaunchAgents/<label>.plist`，日志位于 `~/Library/Logs/<label>.log`。请在已登录桌面用户的 GUI 会话中操作。
-- Linux 默认 unit 为 `agy-telegram-bot.service`，配置位于 `~/.config/systemd/user/<unit>`。使用 `systemctl --user` 和 `journalctl --user`，不操作系统级服务；需要运行中的用户管理器和会话总线。退出登录后继续运行可能需要管理员为该用户启用 lingering；CLI 不自动修改此策略。
-- `--label <name>` 为各命令指定服务名（首字符为字母或数字，其余限字母、数字、点、下划线、连字符，总长不超过 128）。Linux 可省略 `.service` 后缀。接管手工安装的服务时，请始终使用其原 label；旧 macOS 模板使用 `com.example.agy-telegram-bot`，与 CLI 默认值不同。
+- macOS 默认 label 为 `com.wanda.service`，配置位于 `~/Library/LaunchAgents/<label>.plist`，日志位于 `~/Library/Logs/<label>.log`。请在已登录桌面用户的 GUI 会话中操作。
+- Linux 默认 unit 为 `wanda.service`，配置位于 `~/.config/systemd/user/<unit>`。使用 `systemctl --user` 和 `journalctl --user`，不操作系统级服务；需要运行中的用户管理器和会话总线。退出登录后继续运行可能需要管理员为该用户启用 lingering；CLI 不自动修改此策略。
+- `--label <name>` 为各命令指定服务名（首字符为字母或数字，其余限字母、数字、点、下划线、连字符，总长不超过 128）。Linux 可省略 `.service` 后缀。接管手工安装或旧版 `agy-telegram-bot` 服务时，请始终使用原 label，或先卸载旧服务再安装新服务。
 - `--node /absolute/path/to/node` 指定可执行文件。自动解析符号链接，必要时尝试已知 fnm default 别名。Node < 24 或仍处于瞬态目录（`fnm_multishells`、`.cache`、`/tmp`、`/var/folders`）时拒绝安装。升级或删除 Node 版本后，先检查干跑结果，再重新安装以更新固定路径。
-- `--env-file <path>` 默认为仓库内的 `.env`；`--log-file <path>` 覆盖 macOS 日志路径（安装和读取日志时须保持一致）。文件路径支持绝对路径、相对终端当前目录的路径及 `~/...`。`--lines <n>` 默认 50，允许 1–1000。
-- 所有命令均支持 `--dry-run`：不写磁盘，不调用服务管理器或 journal。安装干跑仍校验构建与配置；doctor/install 可能执行指定 Node 的只读 `--version` 探测。doctor 干跑跳过 agy 探测，仅展示待执行的服务查询。
+- `--env-file <path>` 在独立安装模式下默认为 `~/.wanda/.env`（源码目录运行时优先使用仓库内的 `.env`）；`--log-file <path>` 覆盖 macOS 日志路径（安装和读取日志时须保持一致）。文件路径支持绝对路径、相对终端当前目录的路径及 `~/...`。`-n` / `--lines <n>` 默认 50，允许 1–1000。
+- 所有服务管理命令均支持 `--dry-run`：不写磁盘，不调用服务管理器或 journal。安装干跑仍校验构建与配置；doctor/install 可能执行指定 Node 的只读 `--version` 探测。doctor 干跑跳过 agy 探测，仅展示待执行的服务查询。
 
 ```sh
-pnpm service:install --label com.example.agy-telegram-bot --node /path/to/persistent/node --dry-run
-pnpm service:status --label com.example.agy-telegram-bot
+wanda install --label com.example.wanda --node /path/to/persistent/node --dry-run
+wanda status --label com.example.wanda
 ```
 
 `doctor` 是只读自检，构建前也能运行：检查指定 Node、本机 `agy >= 1.5.15`、构建产物、dotenv 配置及权限、工作目录与状态文件隔离、已有状态文件权限，以及服务配置和运行状态。不创建工作目录，不连接 Telegram，也不验证账号登录。存在 `[FAIL]` 时退出码为 1，仅有 `[OK]`/`[WARN]` 时为 0。服务未安装或未加载、文件权限过宽均作为警告，因此安装前也可自检。
 
-密钥仅保留在 `.env`，通过 `--env-file=...` 引用，绝不嵌入服务配置。外部命令的输出和错误不原样展示：状态只显示摘要；日志只保留已知结构化 Bot 事件的时间、事件名、PID、计数及尝试次数，其他文本和字段均被抑制。探测与服务管理命令使用最小环境，不继承密钥或 `NODE_OPTIONS`。
+密钥仅保留在 `.env`，通过 `--env-file=...` 引用，绝不嵌入服务配置。外部命令的输出和错误不原样展示：状态只显示摘要；日志只保留已知结构化事件的时间、事件名、PID、计数及尝试次数，其他文本和字段均被抑制。探测与服务管理命令使用最小环境，不继承密钥或 `NODE_OPTIONS`。
 
-`pnpm` 命令使用已有开发依赖 `tsx`，因此 doctor 无需预构建。构建后可脱离 `tsx` 运行同一个 CLI，例如 `node dist/ops/service.js doctor` 或 `node dist/ops/service.js install --dry-run`。
+在源码仓库开发时，仍可继续使用 `pnpm service:doctor` / `pnpm service:install` / `pnpm service:start` / `pnpm service:stop` / `pnpm service:restart` / `pnpm service:status` / `pnpm service:logs` / `pnpm service:uninstall`。
+
+### 从 `agy-telegram-bot` 迁移到 Wanda
+
+如果你此前使用旧版 `agy-telegram-bot` 的默认路径与服务名，按以下步骤平滑迁移：
+
+1. 停掉并卸载旧服务（避免同一 Bot Token 双跑）：
+   - macOS：`launchctl bootout gui/$(id -u)/com.agy-telegram-bot.service`（或使用你自定义的旧 label），删除旧 plist。
+   - Linux：`systemctl --user disable --now agy-telegram-bot.service`。
+2. 安装 Wanda：`curl -fsSL https://raw.githubusercontent.com/robbin/wanda/main/install.sh | bash`（或 `bash install.sh --local .`）。
+3. 迁移数据与配置：
+   - 将旧 `.env` 复制到 `~/.wanda/.env`（`chmod 600 ~/.wanda/.env`），并将其中 `DEFAULT_CWD` 改为 `~/.wanda/workspace`、`STATE_FILE` 改为 `~/.wanda/state/state.json`（或继续指向原有路径）。
+   - 如迁入新目录，将原 `~/.agy-telegram-bot/` 下的 `BOT.md`、`MEMORY.md`、`schedules.json`、`history/`、`.agents/` 移入 `~/.wanda/workspace/`，将原 `~/.config/agy-telegram-bot/state.json`（及 `cron-state.json`）移入 `~/.wanda/state/`。
+4. 运行 `wanda doctor && wanda install` 验证并启动新服务。
 
 ### macOS（`launchd`）手工模板
 
-仓库提供了通用模板 [`scripts/com.example.agy-telegram-bot.plist.example`](./scripts/com.example.agy-telegram-bot.plist.example)：
+仓库提供了通用模板 [`scripts/com.example.wanda.plist.example`](./scripts/com.example.wanda.plist.example)：
 
-1. 复制模板到 `~/Library/LaunchAgents/com.example.agy-telegram-bot.plist`。
-2. 将 `/path/to/node` 替换为稳定的 Node.js >= 24 绝对路径（避免使用临时 shell 会话路径），将 `/path/to/agy-telegram-bot` 和 `YOUR_USER` 替换为实际路径，并在 `.env` 中把 `AGY_BINARY` 设为 `agy` 的绝对路径。
+1. 复制模板到 `~/Library/LaunchAgents/com.example.wanda.plist`。
+2. 将 `/path/to/node` 替换为稳定的 Node.js >= 24 绝对路径（避免使用临时 shell 会话路径），将 `YOUR_USER` 替换为实际用户名，并在 `~/.wanda/.env` 中把 `AGY_BINARY` 设为 `agy` 的绝对路径。
 3. 校验并加载：
 
 ```sh
-plutil -lint ~/Library/LaunchAgents/com.example.agy-telegram-bot.plist
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.example.agy-telegram-bot.plist
+plutil -lint ~/Library/LaunchAgents/com.example.wanda.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.example.wanda.plist
 ```
 
 macOS 提示：建议在本地桌面会话或 `launchd` 下常驻运行，避免在 SSH 终端长期运行导致 macOS 钥匙串锁定时鉴权失效。
 
 ### Linux（`systemd`）
 
-手工部署可将 [`scripts/agy-telegram-bot.service.example`](./scripts/agy-telegram-bot.service.example) 复制到 `~/.config/systemd/user/agy-telegram-bot.service`。将 `/path/to/node`、`/path/to/agy-telegram-bot` 与 `/home/YOUR_USER/...` 替换为持久的绝对路径；包含特殊字符的路径需正确加引号和转义（CLI 会自动处理）。在 `.env` 中配置 `AGY_BINARY` 绝对路径，然后运行：
+手工部署可将 [`scripts/wanda.service.example`](./scripts/wanda.service.example) 复制到 `~/.config/systemd/user/wanda.service`。将 `/path/to/node` 与 `/home/YOUR_USER/...` 替换为持久的绝对路径；包含特殊字符的路径需正确加引号和转义（CLI 会自动处理）。在 `~/.wanda/.env` 中配置 `AGY_BINARY` 绝对路径，然后运行：
 
 ```sh
 systemctl --user daemon-reload
-systemctl --user enable --now agy-telegram-bot.service
+systemctl --user enable --now wanda.service
 ```
 
 模板在失败后等待 10 秒重启，停止超时为 15 秒，标准输出和错误写入用户 journal，不嵌入任何密钥。
@@ -382,6 +426,7 @@ systemctl --user enable --now agy-telegram-bot.service
 pnpm typecheck
 pnpm build
 pnpm test
+pnpm release:pack   # 打包独立运行归档到 release/wanda-v<version>.tar.gz
 ```
 
 全部自动化测试使用本地离线模拟固件（`tests/fixture-acp.mjs`），运维测试通过依赖注入和临时目录运行；不访问外网、不消耗真实账号额度，也不触碰真实用户服务目录或服务管理器。

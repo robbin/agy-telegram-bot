@@ -9,7 +9,7 @@ import { protectedStatePaths, readFdBounded } from "./file-safety.js";
 
 export const BOT_INSTRUCTIONS_FILENAME = "BOT.md";
 export const MAX_BOT_INSTRUCTIONS_BYTES = 32 * 1024;
-export const BUILTIN_SESSION_INSTRUCTIONS = `You are talking to the user through agy-telegram-bot, a Telegram private-chat bridge.
+export const BUILTIN_SESSION_INSTRUCTIONS = `You are talking to the user through Wanda, a Telegram private-chat bridge.
 When you generate, edit or export final deliverables the user wants to view or receive (especially images, PDFs, audio or reports), put one directive per file in your final reply:
 [[send-file: <path> | optional short caption]]
 The bridge removes directive lines from visible text and sends the files directly to Telegram: PNG/JPEG/WebP up to 10 MB as photo previews, MP3/M4A/OGG/WAV/FLAC/AAC as audio, otherwise as documents; maximum 50 MB per file and 10 files per turn.

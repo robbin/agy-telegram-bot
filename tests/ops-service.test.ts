@@ -39,7 +39,7 @@ function fixture(t: TestContext, platform = "darwin") {
       throw new Error("Unexpected probe (test refuses real processes)");
     },
   });
-  const label = platform === "darwin" ? "com.agy-telegram-bot.service" : "agy-telegram-bot";
+  const label = platform === "darwin" ? "com.wanda.service" : "wanda";
   const target = resolve(home, platform === "darwin" ? "Library/LaunchAgents/" + label + ".plist" : ".config/systemd/user/" + label + ".service");
   const logFile = resolve(home, "Library/Logs", label + ".log");
   const call = async (...args: string[]) => {
@@ -132,10 +132,10 @@ for (const platform of ["darwin", "linux"]) {
 }
 
 test("systemd example is generic, complete, env-file only and contains no personal paths", () => {
-  const unit = fs.readFileSync(resolve("scripts/agy-telegram-bot.service.example"), "utf8");
-  for (const value of ["[Unit]", "Description=AGY Telegram Bot", "After=network-online.target", "Wants=network-online.target",
-    "Type=simple", "WorkingDirectory=/path/to/agy-telegram-bot",
-    "ExecStart=/path/to/node --env-file=/path/to/agy-telegram-bot/.env /path/to/agy-telegram-bot/dist/index.js",
+  const unit = fs.readFileSync(resolve("scripts/wanda.service.example"), "utf8");
+  for (const value of ["[Unit]", "Description=Wanda", "After=network-online.target", "Wants=network-online.target",
+    "Type=simple", "WorkingDirectory=/home/YOUR_USER/.wanda/app",
+    "ExecStart=/path/to/node --env-file=/home/YOUR_USER/.wanda/.env /home/YOUR_USER/.wanda/app/dist/index.js",
     "Environment=PATH=/home/YOUR_USER/.local/bin:/usr/local/bin:/usr/bin:/bin", "Restart=on-failure", "RestartSec=10",
     "TimeoutStopSec=15", "StandardOutput=journal", "StandardError=journal", "WantedBy=default.target"]) assert.ok(unit.includes(value), value);
   assert.doesNotMatch(unit, /TELEGRAM_|TOKEN|SECRET|robbin|\/Users\/|EnvironmentFile=/);
@@ -229,9 +229,9 @@ for (const platform of ["darwin", "linux"]) {
   test(`${platform}: healthy doctor is read-only, reports service/version/config checks and never leaks probe output`, async t => {
     const h = fixture(t, platform);
     fs.mkdirSync(dirname(h.target), { recursive: true }); fs.writeFileSync(h.target, "fixture unit");
-    fs.mkdirSync(resolve(h.home, ".agy-telegram-bot"));
-    fs.mkdirSync(resolve(h.home, ".config/agy-telegram-bot"), { recursive: true });
-    fs.writeFileSync(resolve(h.home, ".config/agy-telegram-bot/state.json"), "{}", { mode: 0o600 });
+    fs.mkdirSync(resolve(h.home, ".wanda/workspace"), { recursive: true });
+    fs.mkdirSync(resolve(h.home, ".wanda/state"), { recursive: true });
+    fs.writeFileSync(resolve(h.home, ".wanda/state/state.json"), "{}", { mode: 0o600 });
     h.replies.set("agy", { code: 0, stdout: `agy 1.5.15 ${token} ${ids} ${otherSecret}` });
     const before = snapshot(h.root), result = await h.call("doctor");
     assert.equal(result.exitCode, 0); assert.doesNotMatch(result.output, /\[FAIL\]|\[WARN\]/);
@@ -245,10 +245,10 @@ for (const platform of ["darwin", "linux"]) {
     const content = fs.readFileSync(h.target, "utf8");
     for (const secret of [token, ids, otherSecret]) assert.ok(!content.includes(secret));
     assert.ok(content.includes("--env-file=")); assert.doesNotMatch(content, /fnm_multishells|\/tmp\/transient/);
-    assert.equal(fs.existsSync(resolve(h.home, ".agy-telegram-bot")), false);
+    assert.equal(fs.existsSync(resolve(h.home, ".wanda/workspace")), false);
     assert.deepEqual(h.serviceCalls(), platform === "darwin" ? [
       ["launchctl", "bootout", "gui/501/" + h.label], ["launchctl", "bootstrap", "gui/501", h.target], ["launchctl", "kickstart", "-k", "gui/501/" + h.label],
-    ] : [["systemctl", "--user", "daemon-reload"], ["systemctl", "--user", "enable", "--now", "agy-telegram-bot.service"]]);
+    ] : [["systemctl", "--user", "daemon-reload"], ["systemctl", "--user", "enable", "--now", "wanda.service"]]);
     assert.equal(fs.readFileSync(h.envFile, "utf8"), h.envText);
   });
   test(`${platform}: uninstall preserves env/state/logs; restart/status/logs have exact argv and suppress arbitrary text`, async t => {
@@ -257,6 +257,8 @@ for (const platform of ["darwin", "linux"]) {
     fs.mkdirSync(dirname(h.logFile), { recursive: true });
     fs.writeFileSync(h.logFile, `{"event":"started","pid":42,"token":"${token}"}\n${ids}\n${otherSecret}\n`);
     const state = resolve(h.home, "state.json"); fs.writeFileSync(state, "{}");
+    assert.equal((await h.call("start")).exitCode, 0);
+    assert.equal((await h.call("stop")).exitCode, 0);
     assert.equal((await h.call("restart")).exitCode, 0);
     const status = await h.call("status"); assert.equal(status.exitCode, 0);
     assert.match(status.output, platform === "darwin" ? /PID=42 LastExitStatus=0/ : /State=active/);
@@ -267,10 +269,13 @@ for (const platform of ["darwin", "linux"]) {
     assert.equal(fs.readFileSync(h.envFile, "utf8"), h.envText);
     assert.ok(fs.existsSync(state)); assert.ok(fs.existsSync(h.logFile));
     assert.deepEqual(h.serviceCalls(), platform === "darwin" ? [
+      ["launchctl", "bootstrap", "gui/501", h.target], ["launchctl", "kickstart", "gui/501/" + h.label],
+      ["launchctl", "bootout", "gui/501/" + h.label],
       ["launchctl", "kickstart", "-k", "gui/501/" + h.label], ["launchctl", "list", h.label], ["launchctl", "bootout", "gui/501/" + h.label],
-    ] : [["systemctl", "--user", "restart", "agy-telegram-bot.service"], ["systemctl", "--user", "status", "agy-telegram-bot.service", "--no-pager"],
-      ["journalctl", "--user", "-u", "agy-telegram-bot.service", "-n", "3", "--no-pager"],
-      ["systemctl", "--user", "disable", "--now", "agy-telegram-bot.service"], ["systemctl", "--user", "daemon-reload"]]);
+    ] : [["systemctl", "--user", "start", "wanda.service"], ["systemctl", "--user", "stop", "wanda.service"],
+      ["systemctl", "--user", "restart", "wanda.service"], ["systemctl", "--user", "status", "wanda.service", "--no-pager"],
+      ["journalctl", "--user", "-u", "wanda.service", "-n", "3", "--no-pager"],
+      ["systemctl", "--user", "disable", "--now", "wanda.service"], ["systemctl", "--user", "daemon-reload"]]);
   });
   test(`${platform}: every --dry-run is filesystem-identical and never calls service managers, journal or agy`, async t => {
     const h = fixture(t, platform);
@@ -278,7 +283,7 @@ for (const platform of ["darwin", "linux"]) {
     const before = snapshot(h.root);
     for (const method of ["mkdirSync", "writeFileSync", "chmodSync", "rmSync"] as const)
       h.deps.fs[method] = () => assert.fail("dry-run attempted a filesystem mutation");
-    for (const command of ["doctor", "install", "uninstall", "restart", "status", "logs"]) {
+    for (const command of ["doctor", "install", "uninstall", "start", "stop", "restart", "status", "logs"]) {
       const result = await h.call(command, "--dry-run"); assert.equal(result.exitCode, 0, result.output);
       if (command === "install") assert.match(result.output, /Write \(0644\)/);
       assert.equal(snapshot(h.root), before, command);
@@ -303,15 +308,15 @@ for (const scenario of ["missing env", "missing build", "invalid config", "wide 
     if (scenario === "invalid config") fs.appendFileSync(h.envFile, "BOT_LOCALE=invalid\n");
     if (scenario === "wide env") fs.chmodSync(h.envFile, 0o644);
     if (scenario === "wide state") {
-      fs.mkdirSync(resolve(h.home, ".config/agy-telegram-bot"), { recursive: true });
-      const state = resolve(h.home, ".config/agy-telegram-bot/state.json"); fs.writeFileSync(state, "{}"); fs.chmodSync(state, 0o644);
+      fs.mkdirSync(resolve(h.home, ".wanda/state"), { recursive: true });
+      const state = resolve(h.home, ".wanda/state/state.json"); fs.writeFileSync(state, "{}"); fs.chmodSync(state, 0o644);
     }
     if (scenario === "agy missing") h.replies.set("agy", { code: 1, stdout: `${token}\n${ids}` });
     if (scenario === "agy old") h.replies.set("agy", { code: 0, stdout: "agy 1.5.14 " + token });
-    if (scenario === "isolation") fs.appendFileSync(h.envFile, "STATE_FILE=~/.agy-telegram-bot/state.json\n");
+    if (scenario === "isolation") fs.appendFileSync(h.envFile, "STATE_FILE=~/.wanda/workspace/state.json\n");
     if (scenario === "symlink isolation") {
-      fs.mkdirSync(resolve(h.home, ".agy-telegram-bot")); fs.writeFileSync(resolve(h.home, ".agy-telegram-bot/state.json"), "{}");
-      fs.symlinkSync(resolve(h.home, ".agy-telegram-bot/state.json"), resolve(h.home, "alias.json"));
+      fs.mkdirSync(resolve(h.home, ".wanda/workspace"), { recursive: true }); fs.writeFileSync(resolve(h.home, ".wanda/workspace/state.json"), "{}");
+      fs.symlinkSync(resolve(h.home, ".wanda/workspace/state.json"), resolve(h.home, "alias.json"));
       fs.appendFileSync(h.envFile, "STATE_FILE=~/alias.json\n");
     }
     const before = snapshot(h.root), result = await h.call("doctor");
