@@ -83,7 +83,7 @@ function boundedSet<K, V>(map: Map<K, V>, key: K, value: V): void {
   if (map.size > MAX_TRACKED_SESSIONS) map.delete(map.keys().next().value!);
 }
 interface Session { cwd: string; instructionsPending: boolean }
-interface PendingSession { cwd: string; sessionId?: string; load: boolean }
+interface PendingSession { cwd: string; sessionId?: string; restore: boolean }
 interface ActivePrompt { sessionId: string; cwd: string; text: string }
 
 /** Pure protocol interception apart from best-effort shared-brain file operations.
@@ -99,7 +99,7 @@ export class AcpProxy {
       stateFile: config.stateFile, historyArchiveEnabled: config.historyArchiveEnabled };
   }
   private archive(sessionId: string, cwd: string, role: "user" | "assistant", text: string, kind: HistoryKind): void {
-    appendHistory(this.brain, { sessionId, cwd, role, text, kind, chatKey: this.config.proxySource });
+    appendHistory(this.brain, { sessionId, cwd, role, text, kind, origin: "interactive", chatKey: this.config.proxySource });
   }
   private finish(id: RpcId, partial: boolean): void {
     const prompt = this.prompts.get(id);
@@ -112,9 +112,9 @@ export class AcpProxy {
     const message = parse(frame), params = object(message?.params);
     if (!message || !params) return frame;
     const id = message.id, sessionId = params.sessionId;
-    if ((message.method === "session/new" || message.method === "session/load") && rpcId(id)) {
+    if ((message.method === "session/new" || message.method === "session/load" || message.method === "session/resume") && rpcId(id)) {
       if (typeof params.cwd === "string" && (message.method === "session/new" || typeof sessionId === "string")) {
-        boundedSet(this.pending, id, { cwd: params.cwd, load: message.method === "session/load",
+        boundedSet(this.pending, id, { cwd: params.cwd, restore: message.method !== "session/new",
           sessionId: typeof sessionId === "string" ? sessionId : undefined });
       }
     }
@@ -174,9 +174,10 @@ export class AcpProxy {
       const result = object(message.result), pending = this.pending.get(message.id);
       if (pending) {
         this.pending.delete(message.id);
-        const sessionId = pending.load ? pending.sessionId : result?.sessionId;
+        // load/resume may return {}; the requested id remains authoritative.
+        const sessionId = pending.restore ? pending.sessionId : result?.sessionId;
         if (!("error" in message) && result && typeof sessionId === "string") {
-          boundedSet(this.sessions, sessionId, { cwd: pending.cwd, instructionsPending: !pending.load });
+          boundedSet(this.sessions, sessionId, { cwd: pending.cwd, instructionsPending: !pending.restore });
         }
       }
       this.finish(message.id, "error" in message || result?.stopReason === "cancelled");

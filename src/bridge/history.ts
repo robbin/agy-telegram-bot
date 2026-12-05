@@ -1,5 +1,6 @@
 import { constants, closeSync, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readSync,
-  readdirSync, realpathSync, writeFileSync, type Stats } from "node:fs";
+  readdirSync, realpathSync, writeSync, type Stats } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { dirname, resolve } from "node:path";
 import { canonicalPath, within } from "../config.js";
 import { log } from "../logger.js";
@@ -9,14 +10,18 @@ export interface HistoryOptions {
   defaultCwd: string; allowedRoots: string[]; stateFile: string; historyArchiveEnabled?: boolean; now?: Date;
 }
 export type HistoryKind = "message" | "async" | "partial" | "scheduled";
+const historyOrigins = ["interactive", "scheduled", "memory_consolidation", "review"] as const;
+export type HistoryOrigin = typeof historyOrigins[number];
 export interface HistoryEntry {
   role: "user" | "assistant"; chatKey: string; threadId?: number; sessionId?: string; cwd?: string;
   kind: HistoryKind; text: string;
+  origin: HistoryOrigin; // Selected by the caller, never inferred from agent/user text.
 }
 export interface HistoryHit {
   ts: string; role: HistoryEntry["role"]; chatKey: string; threadId?: number; sessionId?: string;
   kind: HistoryEntry["kind"]; excerpt: string; contextRole?: HistoryEntry["role"]; contextExcerpt?: string;
   file?: string; line?: number;
+  v?: 2; id?: string; origin?: HistoryOrigin; // Absent for legacy records; do not invent provenance.
 }
 export type HistorySearchResult = { kind: "usage" | "invalid-regex" } |
   { kind: "ok"; matches: HistoryHit[]; hasMore: boolean; budgetReached: boolean };
@@ -82,7 +87,11 @@ function location(options: HistoryOptions, create: boolean): Location {
   if (!cwdStat.isDirectory() || cwdStat.isSymbolicLink()) fail();
   const directory = resolve(cwd, "history");
   check(resolve(rawCwd, "history")); check(directory);
-  if (!optionalStat(directory) && create) mkdirSync(directory, { mode: 0o700 });
+  if (!optionalStat(directory) && create) {
+    try { mkdirSync(directory, { mode: 0o700 }); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+    // Another Wanda writer may have created it; still verify its identity/type below.
+  }
   const directoryStat = lstatSync(directory);
   if (!directoryStat.isDirectory() || directoryStat.isSymbolicLink() || realpathSync(directory) !== directory) fail();
   return { cwd, directory, cwdStat, directoryStat, check };
@@ -106,12 +115,19 @@ function limitText(text: string, maximum: number): string {
   return text.slice(0, end);
 }
 
-/** Best effort, synchronous, and never uses entry.cwd as an output destination. */
+/** Shared append entry point for all Wanda channels. This is an observed, redacted,
+ * 16,000-character-capped conversation archive, not a complete transcript or transaction log.
+ * Cooperating local writers use one O_APPEND write: no lock wait, retry loop or fsync.
+ * I/O is synchronous (not an async filesystem guarantee); short writes/errors are diagnosed
+ * without throwing into message forwarding. Crashes/non-cooperating writers can leave fragments
+ * or lose records, including the next append joined to a broken tail. Readers never repair it.
+ * Never uses entry.cwd as an output destination. */
 export function appendHistory(options: HistoryOptions, entry: HistoryEntry): void {
   if (options.historyArchiveEnabled === false) return;
   let fd: number | undefined, directoryFd: number | undefined;
   try {
     if (!entry.text.trim()) return;
+    if (!historyOrigins.includes(entry.origin)) fail();
     const redacted = redactHistory(entry.text), text = limitText(redacted, MAX_HISTORY_TEXT_CHARACTERS);
     if (!text.trim()) return;
     const now = options.now ?? new Date(), ts = now.toISOString();
@@ -126,11 +142,13 @@ export function appendHistory(options: HistoryOptions, entry: HistoryEntry): voi
     if (before && (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1)) fail();
     fd = openSync(path, constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
     verifyFile(loc, path, fd, before); fchmodSync(fd, 0o600); verifyFile(loc, path, fd, before);
-    const record = { ts, role: entry.role, chatKey: entry.chatKey,
+    // Generate once at append time; neither caller fields nor quoted JSON can override metadata.
+    const record = { v: 2, id: randomUUID(), origin: entry.origin, ts, role: entry.role, chatKey: entry.chatKey,
       ...(entry.threadId !== undefined ? { threadId: entry.threadId } : {}),
       ...(entry.sessionId ? { sessionId: entry.sessionId } : {}), ...(entry.cwd ? { cwd: entry.cwd } : {}), kind: entry.kind, text,
       ...(text !== redacted ? { truncated: true } : {}) };
-    writeFileSync(fd, JSON.stringify(record) + "\n", "utf8");
+    const data = Buffer.from(JSON.stringify(record) + "\n", "utf8");
+    if (writeSync(fd, data, 0, data.length) !== data.length) fail();
   } catch { try { log("history_write_failed"); } catch { /* Logging cannot break the chat either. */ } }
   finally { close(fd); close(directoryFd); }
 }
@@ -180,11 +198,20 @@ function safeRegex(pattern: string): boolean {
   }
   return true;
 }
-interface Row extends HistoryEntry { ts: string; file: string; line: number }
+interface Row extends Omit<HistoryEntry, "origin"> {
+  ts: string; file: string; line: number; v?: 1 | 2; id?: string; origin?: HistoryOrigin;
+}
 function parseRow(line: string, file: string, number: number): Row | undefined {
   try {
     const row = JSON.parse(line) as Partial<Row> | null;
-    if (!row || typeof row !== "object" || typeof row.ts !== "string" || !Number.isFinite(Date.parse(row.ts)) ||
+    if (!row || typeof row !== "object" || Array.isArray(row)) return;
+    // v1 (including the original unversioned schema) carries no trusted source metadata.
+    // Malformed/unknown versions are barriers, not silently downgraded to interactive rows.
+    if (row.v === 2) {
+      if (typeof row.id !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(row.id) ||
+        !historyOrigins.includes(row.origin as HistoryOrigin)) return;
+    } else if ((row.v !== undefined && row.v !== 1) || row.id !== undefined || row.origin !== undefined) return;
+    if (typeof row.ts !== "string" || !Number.isFinite(Date.parse(row.ts)) ||
       !["user", "assistant"].includes(row.role ?? "") || typeof row.chatKey !== "string" ||
       !["message", "async", "partial", "scheduled"].includes(row.kind ?? "") || typeof row.text !== "string" || !row.text.trim() ||
       (row.sessionId !== undefined && typeof row.sessionId !== "string") ||
@@ -236,6 +263,9 @@ export function searchHistory(options: HistoryOptions, rawQuery: string): Histor
         // A budget-limited tail can start inside JSON or a UTF-8 sequence; never parse that fragment.
         if (start > 0) lines[0] = "";
         if (lines.at(-1) === "") lines.pop();
+        // A newline is the append boundary, even if an unterminated tail happens to be valid JSON.
+        // Keep a barrier for fragments/malformed rows; concurrent appends wait for the next search.
+        else lines[lines.length - 1] = "";
         for (let i = lines.length - 1; i >= 0; i--) rows.push(parseRow(lines[i]!, name, start > 0 ? 0 : i + 1));
       } catch { rows.push(undefined); /* Unsafe files also break adjacency. */ }
       finally { close(fd); }
@@ -257,6 +287,7 @@ export function searchHistory(options: HistoryOptions, rawQuery: string): Histor
       const context = neighbor(preferred) ?? neighbor(-preferred);
       result.matches.push({ ts: row.ts, role: row.role, chatKey: row.chatKey, threadId: row.threadId,
         sessionId: row.sessionId, kind: row.kind, excerpt: excerpt(row.text, at, 200),
+        ...(row.v === 2 ? { v: 2 as const, id: row.id, origin: row.origin } : {}),
         ...(context ? { contextRole: context.role, contextExcerpt: excerpt(context.text, 0, 100) } : {}),
         file: row.file, ...(row.line ? { line: row.line } : {}) });
     }

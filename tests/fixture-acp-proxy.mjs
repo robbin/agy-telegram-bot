@@ -33,8 +33,9 @@ if (args.includes("worker")) {
   input.on("line", line => {
     const frame = JSON.parse(line), { id, method, params = {} } = frame;
     if (method === "session/new") send({ id, result: { sessionId: "s" + ++count } });
-    else if (method === "session/load") {
-      chunk(params.sessionId, "REPLAY_NOT_ARCHIVED"); send({ id, result: {} });
+    else if (method === "session/load" || method === "session/resume") {
+      if (method === "session/load") chunk(params.sessionId, "REPLAY_NOT_ARCHIVED");
+      send({ id, result: {} });
     } else if (method === "session/prompt") {
       chunk(params.sessionId, "你好🙂 "); chunk(params.sessionId, "complete reply");
       send({ id, result: { stopReason: params.cancel ? "cancelled" : "end_turn", echo: params, extension: "untouched" } });

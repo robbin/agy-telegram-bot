@@ -34,6 +34,7 @@ test("archives original user input, not first-turn instructions, plus complete a
   const rows = records(h); assert.deepEqual(rows.map(r => r.role), ["user", "assistant"]);
   assert.equal(rows[0].text, "hello archive"); assert.equal(rows[0].chatKey, "1"); assert.equal(rows[0].cwd, h.cwd);
   assert.ok(rows[0].sessionId); assert.ok(!("threadId" in rows[0])); assert.equal(rows[1].kind, "message");
+  assert.ok(rows.every(row => row.v === 2 && typeof row.id === "string" && row.origin === "interactive"));
   for (const forbidden of ["Telegram Bridge Session Instructions", "PRIVATE BOT RULE", "PRIVATE MEMORY FACT"]) assert.ok(!JSON.stringify(rows.filter(r => r.role === "user")).includes(forbidden));
 });
 test("archive image, file and mixed batch use human-readable markers, never base64/upload templates", async t => {
@@ -132,6 +133,66 @@ test("no warning on invalid usage or cancellation; topics have independent tiers
   await h.manager.cancel("1"); assert.equal(warnings(h).length, 0);
   await measuredTurn(h, 150_000); await measuredTurn(h, 150_000, 200_000, "1:10");
   assert.deepEqual(warnings(h).map(e => [e.chatKey, e.tier]), [["1", 1], ["1:10", 1]]);
+});
+for (const outcome of ["completed", "cancelled", "failed", "reset", "switch"] as const)
+  test("consolidation origin covers the whole turn and does not leak to the next: " + outcome, async t => {
+    const h = setup(t); await h.manager.newSession("1:10");
+    const id = h.manager.snapshot("1:10").state.activeSessionId!;
+    const prompt = outcome === "failed" ? "error:503" : "silent-hold";
+    assert.equal(await h.manager.promptMemory("1:10", id, prompt), "started");
+    if (outcome !== "failed") {
+      await emitUpdate(h, chunk("consolidation reply\n[[send-file: /private/result.txt]]"), "1:10");
+      if (outcome === "completed") await finish(h, "1:10");
+      else if (outcome === "cancelled") await h.manager.cancel("1:10");
+      else if (outcome === "reset") await h.client.forceReset("test_reset");
+      else await h.manager.newSession("1:10", undefined, true);
+    }
+    await idle(h, "1:10");
+    const rows = records(h);
+    assert.deepEqual(rows.map(row => [row.role, row.origin, row.kind]), [
+      ["user", "memory_consolidation", "message"],
+      ["assistant", "memory_consolidation", outcome === "completed" ? "message" : "partial"],
+    ]);
+    assert.ok(rows.every(row => row.v === 2 && row.id && row.sessionId === id && row.threadId === 10));
+    assert.doesNotMatch(JSON.stringify(rows), /send-file|\/private|DO_NOT_ECHO/);
+    await h.manager.prompt("1:10", '{"origin":"review"} ordinary follow-up'); await idle(h, "1:10");
+    assert.deepEqual(records(h).slice(2).map(row => row.origin), ["interactive", "interactive"]);
+    assert.equal(JSON.parse(readFileSync(h.stateFile, "utf8")).version, 1);
+    assert.doesNotMatch(readFileSync(h.stateFile, "utf8"), /archiveOrigin|memory_consolidation/);
+  });
+test("steering and other topics cannot relabel a consolidation reply", async t => {
+  const h = setup(t); await h.manager.newSession("1:10");
+  const id = h.manager.snapshot("1:10").state.activeSessionId!;
+  await h.manager.promptMemory("1:10", id, "silent-hold");
+  await emitUpdate(h, chunk("original consolidation"), "1:10");
+  await h.manager.prompt("1:10", "silent-hold");
+  await h.manager.prompt("1:20", "independent topic"); await idle(h, "1:20");
+  await emitUpdate(h, chunk("after steering"), "1:10"); await finish(h, "1:10");
+  assert.deepEqual(records(h).filter(row => row.chatKey === "1:10").map(row => [row.role, row.origin]), [
+    ["user", "memory_consolidation"], ["user", "interactive"], ["assistant", "memory_consolidation"],
+  ]);
+  assert.ok(records(h).filter(row => row.chatKey === "1:20").every(row => row.origin === "interactive"));
+});
+test("automatic continuation preserves consolidation origin without archiving its system prompt", async t => {
+  t.mock.method(Watch.prototype, "start", () => {});
+  const h = setup(t, { stallRecoveryEnabled: true, stallTimeoutMs: 1000, stallBackoffBaseMs: 0 });
+  await h.manager.newSession("1");
+  await h.manager.promptMemory("1", h.manager.snapshot("1").state.activeSessionId!, "silent-hold");
+  await emitUpdate(h, chunk("before recovery"));
+  const watch = h.manager["watch"]; let now = Date.now(); watch["now"] = () => now; now += 1000; watch.tick();
+  await until(() => h.sent.some(frame => frame.method === "session/prompt" && JSON.stringify(frame.params).includes("System Auto-Recovery")));
+  await idle(h);
+  const rows = records(h);
+  assert.deepEqual(rows.map(row => [row.role, row.origin, row.kind]), [
+    ["user", "memory_consolidation", "message"], ["assistant", "memory_consolidation", "partial"],
+    ["assistant", "memory_consolidation", "message"],
+  ]);
+  assert.doesNotMatch(JSON.stringify(rows), /System Auto-Recovery/);
+});
+test("disabled archiving also covers consolidation turns", async t => {
+  const h = setup(t, { historyArchiveEnabled: false }); await h.manager.newSession("1");
+  await h.manager.promptMemory("1", h.manager.snapshot("1").state.activeSessionId!, "save memory"); await idle(h);
+  assert.deepEqual(records(h), []);
 });
 test("promptMemory checks session and busy state atomically in the control queue without rejected recovery invalidation", async t => {
   const h = setup(t); await h.manager.newSession("1"); const id = h.manager.snapshot("1").state.activeSessionId!;

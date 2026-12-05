@@ -131,14 +131,58 @@ test("image-only prompt gets a new text block; slash and recovery skip pending i
   assert.equal(h.prompt("ordinary", 10).params.prompt, "ordinary");
 });
 
-test("load never injects or archives replay, but subsequent live messages preserve cwd", t => {
+for (const method of ["session/load", "session/resume"]) test(method + " never injects or archives replay, but subsequent live messages preserve cwd", t => {
   const h = setup(t);
-  h.up({ id: "load", method: "session/load", params: { sessionId: "s1", cwd: h.other } });
-  h.chunk("REPLAY"); h.down({ id: "load", result: {} });
+  writeFileSync(resolve(h.cwd, "BOT.md"), "MUST_NOT_INJECT_BOT");
+  writeFileSync(resolve(h.cwd, "MEMORY.md"), "MUST_NOT_INJECT_MEMORY");
+  const request = ' ' + wire({ id: "restore", method, params: { sessionId: "s1", cwd: h.other,
+    mcpServers: [{ name: "host", command: "/host/tool", args: [], env: [] }], _meta: { host: true } }, vendor: 7 }).trimEnd() + '\r\n';
+  assert.equal(h.proxy.upstream(request), request);
+  h.chunk("REPLAY"); const response = wire({ id: "restore", result: {} });
+  assert.equal(h.proxy.downstream(response), response);
   assert.equal(h.prompt("after load").params.prompt, "after load");
   h.chunk("one "); h.chunk("two🙂"); h.down({ id: 2, result: { stopReason: "end_turn" } });
   assert.deepEqual(h.history().map(r => [r.role, r.cwd, r.text]), [["user", h.other, "after load"], ["assistant", h.other, "one two🙂"]]);
   assert.equal(existsSync(h.config.stateFile), false);
+  assert.ok(h.history().every(row => row.v === 2 && row.id && row.origin === "interactive"));
+});
+
+test("resume tracks authoritative request IDs, rejects failed/malformed restores and cleans pending closes", t => {
+  const h = setup(t);
+  h.up({ id: 1, method: "session/resume", params: { sessionId: "s1", cwd: h.other } });
+  h.up({ id: "1", method: "session/new", params: { cwd: h.cwd } });
+  h.down({ id: "1", result: { sessionId: "s2" } });
+  h.down({ id: 1, result: { sessionId: "not-authoritative" } });
+  assert.equal(h.prompt("restored", 2).params.prompt, "restored"); h.chunk("answer"); h.down({ id: 2, result: {} });
+  assert.match(h.prompt("new", 3, { sessionId: "s2" }).params.prompt, /Shared Brain/);
+  h.up({ id: 4, method: "session/resume", params: { sessionId: "failed", cwd: h.other } });
+  h.down({ id: 4, error: { code: -32002 } }); h.down({ id: 4, result: {} });
+  h.up({ id: 5, method: "session/resume", params: { sessionId: "closed", cwd: h.other } });
+  h.up({ method: "session/close", params: { sessionId: "closed" } }); h.down({ id: 5, result: {} });
+  for (const params of [{ sessionId: "no-cwd" }, { cwd: h.other }, { sessionId: 3, cwd: h.other }]) {
+    const request = wire({ id: 6, method: "session/resume", params });
+    assert.equal(h.proxy.upstream(request), request); h.down({ id: 6, result: {} });
+  }
+  const before = h.history();
+  for (const sessionId of ["failed", "closed", "no-cwd", "not-authoritative"])
+    assert.equal(h.prompt("untracked", 7, { sessionId }).params.prompt, "untracked");
+  assert.deepEqual(h.history(), before);
+  h.up({ id: 8, method: "session/resume", params: { sessionId: "s2", cwd: h.cwd } }); h.down({ id: 8, result: {} });
+  assert.equal(h.prompt("resumed again", 9, { sessionId: "s2" }).params.prompt, "resumed again");
+});
+
+test("resume supersedes an unconsumed new-session injection and remains bounded", t => {
+  const h = setup(t); h.create();
+  h.up({ id: 10, method: "session/resume", params: { sessionId: "s1", cwd: h.other } }); h.down({ id: 10, result: {} });
+  assert.equal(h.prompt("no frozen snapshot").params.prompt, "no frozen snapshot");
+  for (let n = 0; n <= MAX_TRACKED_SESSIONS; n++)
+    h.up({ id: n + 100, method: "session/resume", params: { sessionId: "pending-" + n, cwd: h.other } });
+  h.down({ id: 100, result: {} });
+  const before = h.history(); h.prompt("evicted pending", 20, { sessionId: "pending-0" }); assert.deepEqual(h.history(), before);
+  for (let n = 1; n <= MAX_TRACKED_SESSIONS; n++) h.down({ id: n + 100, result: {} });
+  h.prompt("evicted session", 21); assert.deepEqual(h.history(), before);
+  assert.equal(h.prompt("last restored", 22, { sessionId: "pending-" + MAX_TRACKED_SESSIONS }).params.prompt, "last restored");
+  assert.equal(h.history().at(-1)!.text, "last restored");
 });
 
 test("bidirectional archive strips secrets and instruction headers, handles errors/cancel and caps reply memory", t => {
@@ -149,7 +193,8 @@ test("bidirectional archive strips secrets and instruction headers, handles erro
   const rows = h.history();
   assert.equal(rows[1]!.kind, "partial"); assert.equal(rows[3]!.kind, "partial"); assert.equal(rows[5]!.kind, "message");
   assert.equal(rows[5]!.text.length, MAX_HISTORY_TEXT_CHARS); assert.equal(rows[5]!.truncated, true);
-  assert.ok(rows.every(r => r.chatKey === "test-host" && r.sessionId === "s1" && r.cwd === h.other));
+  assert.ok(rows.every(r => r.chatKey === "test-host" && r.sessionId === "s1" && r.cwd === h.other && r.v === 2 && r.id && r.origin === "interactive"));
+  assert.equal(new Set(rows.map(r => r.id)).size, rows.length);
   assert.doesNotMatch(JSON.stringify(rows), /fake-secret|fake-token|Shared Brain Session Instructions/);
   assert.match(rows[0]!.text, /sensitive field hidden/);
 });
@@ -275,14 +320,14 @@ test("CLI stdout stays RPC-only with skipped BOT, truncated MEMORY, failed histo
   assert.match(cli.stderr(), /fixture authentication diagnostic/);
 });
 
-test("CLI load replay and live archive; env-file fallback; all forwarded flags retained", { timeout: 15_000 }, async t => {
+for (const method of ["session/load", "session/resume"]) test("CLI restore and live archive; env-file fallback; flags retained: " + method, { timeout: 15_000 }, async t => {
   const h = setup(t), file = resolve(h.root, "fixture.env");
   writeFileSync(file, "TELEGRAM_BOT_TOKEN=fake\nTELEGRAM_ALLOWED_USER_IDS=invalid\nFIXTURE_CHOICE=file\n");
   const cli = launch(t, { ...h.env, AGY_BOT_ENV_FILE: file, FIXTURE_CHOICE: "explicit" }, [fixture, "acp", "--disable-telemetry", "--process-per-session"]);
   await cli.wait(f => f.method === "fixture/ready");
   const environment = await cli.request({ id: 50, method: "fixture/env" });
   assert.deepEqual(environment.result, { args: ["acp", "--disable-telemetry", "--process-per-session"], token: false, ids: false, choice: "explicit" });
-  await cli.request({ id: 1, method: "session/load", params: { sessionId: "loaded", cwd: h.other } });
+  await cli.request({ id: 1, method, params: { sessionId: "loaded", cwd: h.other } });
   const reply = await cli.request({ id: 2, method: "session/prompt", params: { sessionId: "loaded", prompt: "hello", cancel: true } });
   assert.equal(reply.result.echo.prompt, "hello");
   assert.deepEqual(h.history().map(r => [r.role, r.cwd, r.kind, r.text]), [

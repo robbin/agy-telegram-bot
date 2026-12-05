@@ -89,15 +89,16 @@ test("fresh /cron and show do not write chat state, start ACP, flush inbound or 
   assert.equal(entry.activity, activity); assert.equal(entry.recoverySuspended, false); assert.equal(h.manager.snapshot("1").turn, turn);
   assert.equal(h.sent.length, sent); assert.deepEqual(readFileSync(h.stateFile), state);
 });
-test("scheduled Markdown/table/files use target topic, isolated cwd and scheduled history", async t => {
+for (const source of ["scheduled", "manual"] as const) test("scheduled Markdown/table/files retain scheduled origin: " + source, async t => {
   const h = mockTelegram(t, {}, "normal"); writeFileSync(resolve(h.other, "report.txt"), "final report");
   const output = result(h, { cwd: h.other, text: result(h).text + "\n[[send-file: report.txt | Report]]" });
-  assert.equal(await h.ui.deliverScheduledResult(job(h, { threadId: 22 }), output, { source: "scheduled", signal: new AbortController().signal }), "ok");
+  assert.equal(await h.ui.deliverScheduledResult(job(h, { threadId: 22 }), output, { source, signal: new AbortController().signal }), "ok");
   assert.ok(sends(h).every(c => c.payload.message_thread_id === 22)); assert.ok(sends(h).some(c => c.payload.parse_mode === "HTML"));
   assert.ok(h.calls.some(c => c.method === "sendDocument" && c.payload.message_thread_id === 22));
   assert.doesNotMatch(JSON.stringify(sends(h)), /send-file:/);
   const dir = resolve(h.cwd, "history"), archive = JSON.parse(readFileSync(resolve(dir, readdirSync(dir)[0]!), "utf8").trim());
-  assert.equal(archive.kind, "scheduled"); assert.equal(archive.chatKey, "1:22"); assert.equal(archive.threadId, 22);
+  assert.equal(archive.kind, "scheduled"); assert.equal(archive.origin, "scheduled"); assert.equal(archive.v, 2); assert.ok(archive.id);
+  assert.equal(archive.chatKey, "1:22"); assert.equal(archive.threadId, 22);
   assert.equal(archive.sessionId, "temporary"); assert.equal(archive.cwd, h.other); assert.match(archive.text, /^\[cron: daily\]/);
   assert.equal(h.launches(), 0); assert.equal(existsSync(h.stateFile), false);
 });

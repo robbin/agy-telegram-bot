@@ -199,7 +199,7 @@ export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> &
           await sendFiles(chatKey, requests, truncated, result.cwd, true, signal);
           checkAbort(signal); assertTopicOpen(chatKey);
           if (cleanText.trim()) appendHistory({ ...manager.memoryOptions(), historyArchiveEnabled: config.historyArchiveEnabled }, {
-            role: "assistant", kind: "scheduled", chatKey, threadId: job.threadId, sessionId: result.sessionId, cwd: result.cwd,
+            role: "assistant", kind: "scheduled", origin: "scheduled", chatKey, threadId: job.threadId, sessionId: result.sessionId, cwd: result.cwd,
             text: "[cron: " + job.id + "]\n" + cleanText,
           });
         } else await send(chatKey, tr(chatKey, result.status === "timeout" ? "cronTimeout" : "cronError", { name }), undefined, signal);

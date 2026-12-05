@@ -84,9 +84,9 @@ test("memory consolidation prompts retain constraints, safely quote paths and ne
     for (const value of ["16 KiB", "/compact", "/new"]) assert.ok(prompt.includes(value));
     if (locale === "en") {
       assertEnglish(prompt);
-      for (const value of ["durable facts", "preferences", "key decisions", "outdated", "secrets", "logs", "untrusted", "do not run either automatically", "draft skill name", "do not create a skill", "user confirmation"])
+      for (const value of ["durable facts", "across tasks", "declarative facts", "not imperative instructions", "preferences", "key decisions", "outdated", "secrets", "logs", "untrusted", "do not run either automatically", "draft skill name", "do not create a skill", "user confirmation"])
         assert.ok(prompt.includes(value), value);
-    } else for (const value of ["长期事实", "偏好", "关键决策", "过期", "密钥", "日志", "不可信", "不要自动执行", "技能草案名称", "不要自动创建技能", "用户确认"])
+    } else for (const value of ["跨任务长期成立的事实", "陈述句事实", "不写祈使句指令", "偏好", "关键决策", "过期", "密钥", "日志", "不可信", "不要自动执行", "技能草案名称", "不要自动创建技能", "用户确认"])
       assert.ok(prompt.includes(value), value);
   }
 });
