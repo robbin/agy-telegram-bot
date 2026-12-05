@@ -170,6 +170,13 @@ try_release_install() {
 
   local tag="$VERSION"
   if [ -z "$tag" ]; then
+    local latest_url
+    latest_url="$(curl -fsSI -o /dev/null -w '%{redirect_url}' "https://github.com/${WANDA_REPO}/releases/latest" 2>/dev/null || true)"
+    case "$latest_url" in
+      */releases/tag/*) tag="${latest_url##*/releases/tag/}" ;;
+    esac
+  fi
+  if [ -z "$tag" ]; then
     local api_url="https://api.github.com/repos/${WANDA_REPO}/releases/latest"
     local json
     json="$(curl -fsSL -H "Accept: application/vnd.github+json" "$api_url" 2>/dev/null || true)"
