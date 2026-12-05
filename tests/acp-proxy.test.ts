@@ -137,7 +137,9 @@ for (const method of ["session/load", "session/resume"]) test(method + " never i
   writeFileSync(resolve(h.cwd, "MEMORY.md"), "MUST_NOT_INJECT_MEMORY");
   const request = ' ' + wire({ id: "restore", method, params: { sessionId: "s1", cwd: h.other,
     mcpServers: [{ name: "host", command: "/host/tool", args: [], env: [] }], _meta: { host: true } }, vendor: 7 }).trimEnd() + '\r\n';
-  assert.equal(h.proxy.upstream(request), request);
+  const mounted = JSON.parse(h.proxy.upstream(request));
+  assert.equal(mounted.params.mcpServers.pop().name, "wanda-brain");
+  assert.deepEqual(mounted, JSON.parse(request));
   h.chunk("REPLAY"); const response = wire({ id: "restore", result: {} });
   assert.equal(h.proxy.downstream(response), response);
   assert.equal(h.prompt("after load").params.prompt, "after load");

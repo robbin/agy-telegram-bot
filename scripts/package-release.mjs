@@ -78,7 +78,7 @@ function copyProdDependencies(sourceRoot, targetRoot) {
 }
 
 function stageRuntime(stageDir) {
-  const required = ["dist/index.js", "dist/cli.js", "dist/acp-proxy.js", "dist/ops/service.js"];
+  const required = ["dist/index.js", "dist/cli.js", "dist/acp-proxy.js", "dist/mcp/entry.js", "dist/ops/service.js"];
   for (const rel of required) {
     if (!existsSync(join(repoRoot, rel))) {
       throw new Error(`Missing build artifact ${rel}. Run "pnpm build" first.`);

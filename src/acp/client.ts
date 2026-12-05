@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { buildBrainMcp, type BrainMcpOptions, type StdioMcpServer } from "./brain-mcp.js";
 import type { OwnedTransport } from "./transport.js";
 import { log } from "../logger.js";
 import { configOptionSchema, elicitationSchema, permissionSchema, sessionInfoSchema, sessionSchema, updateSchema,
@@ -28,8 +29,10 @@ export const MAX_LATE_HANDLERS = 256;
 export interface AcpCallOptions { signal?: AbortSignal; timeoutMs?: number; resetOnTimeout?: boolean; onLateResult?: (result: unknown) => void }
 export interface AcpClient {
   ensureConnected(): Promise<void>;
+  configureBrain?(options: BrainMcpOptions): void;
   newSession(cwd: string, options?: AcpCallOptions): Promise<{ sessionId: string; configOptions: AcpConfigOption[] }>;
   resumeSession(sessionId: string, cwd: string): Promise<{ sessionId: string; configOptions: AcpConfigOption[] }>;
+  loadSession?(sessionId: string, cwd: string): Promise<{ sessionId: string; configOptions: AcpConfigOption[] }>;
   closeSession(sessionId: string, options?: AcpCallOptions): Promise<void>;
   listSessions(cwd?: string): Promise<SessionInfo[]>;
   setConfigOption(sessionId: string, configId: string, value: string, options?: AcpCallOptions): Promise<AcpConfigOption[]>;
@@ -47,6 +50,9 @@ export interface AcpClient {
 interface Pending { resolve: (value: unknown) => void; reject: (error: Error) => void; timer?: ReturnType<typeof setInterval>; cleanup?: () => void }
 export class RpcAcpClient implements AcpClient {
   private transport?: OwnedTransport;
+  private brainMcp?: StdioMcpServer;
+  configureBrain(options: BrainMcpOptions): void { this.brainMcp = buildBrainMcp(options); }
+  private mcpServers(): StdioMcpServer[] { return this.brainMcp ? [this.brainMcp] : []; }
   private connecting?: Promise<void>;
   private resetting: Promise<void> = Promise.resolve();
   private disposed = false;
@@ -178,12 +184,14 @@ export class RpcAcpClient implements AcpClient {
     await this.ensureConnected();
     return this.request(method, params, { ...options, timeout: options?.timeoutMs }).promise;
   }
-  async newSession(cwd: string, options?: AcpCallOptions) { return sessionSchema.parse(await this.call("session/new", { cwd, mcpServers: [] }, options)); }
-  async resumeSession(sessionId: string, cwd: string) {
-    const result = await this.call("session/resume", { sessionId, cwd, mcpServers: [] });
-    // ACP resume may omit sessionId; the requested id remains authoritative.
-    return sessionSchema.parse({ sessionId, ...(typeof result === "object" && result ? result : {}) });
+  async newSession(cwd: string, options?: AcpCallOptions) { return sessionSchema.parse(await this.call("session/new", { cwd, mcpServers: this.mcpServers() }, options)); }
+  private async restoreSession(method: "session/load" | "session/resume", sessionId: string, cwd: string) {
+    const result = await this.call(method, { sessionId, cwd, mcpServers: this.mcpServers() });
+    // ACP restore may omit sessionId; the requested id remains authoritative.
+    return sessionSchema.parse({ ...(typeof result === "object" && result ? result : {}), sessionId });
   }
+  async loadSession(sessionId: string, cwd: string) { return this.restoreSession("session/load", sessionId, cwd); }
+  async resumeSession(sessionId: string, cwd: string) { return this.restoreSession("session/resume", sessionId, cwd); }
   async closeSession(sessionId: string, options?: AcpCallOptions): Promise<void> { await this.call("session/close", { sessionId }, options); }
   async listSessions(cwd?: string): Promise<SessionInfo[]> {
     return z.object({ sessions: z.array(sessionInfoSchema) }).parse(await this.call("session/list", { cwd })).sessions;

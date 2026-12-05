@@ -128,7 +128,7 @@ if (mode.startsWith("usage-")) {
     if (method === "initialize") {
       if (mode === "hang-initialize") return;
       response(id, { protocolVersion: 1, agentInfo: { name: "fixture", version: "1.5.22" }, agentCapabilities: { sessionCapabilities: { resume: {}, list: {} } } });
-    } else if (method === "session/new" || method === "session/resume") {
+    } else if (method === "session/new" || method === "session/resume" || method === "session/load") {
       const sessionId = method === "session/new" ? "session-" + (++count) : params.sessionId;
       const state = fresh(params.cwd); sessions.set(sessionId, state);
       if (mode === "phase2") update(sessionId, { sessionUpdate: "available_commands_update", availableCommands: [{ name: "compact" }, { name: "native-test" }] });

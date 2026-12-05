@@ -6,7 +6,7 @@ import { dirname, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseEnv } from "node:util";
-import { canonicalPath, expandPath } from "./config.js";
+import { canonicalPath, expandPath, loadBrainConfig } from "./config.js";
 import { runService, createDependencies } from "./ops/service.js";
 import { log, setLogStream } from "./logger.js";
 
@@ -66,6 +66,9 @@ Setup & Runtime:
                                Initialize ~/.wanda directories and .env (0600)
   run [--env-file <path>]      Run Wanda in the foreground
   acp-proxy [args...]          Run the shared-brain ACP proxy (passes args to agy)
+  history search|scroll|sessions [options]
+                               Read archived history (--json, --env-file supported)
+  mcp                          Read-only stdio MCP; explicit brain environment only (no .env)
   update [--version <tag>] [--from-source] [--local <dir>] [--no-restart]
                                Update ~/.wanda/app in place (keeps .env, state, workspace)
 
@@ -252,6 +255,7 @@ async function runUpdate(args: string[], ctx: CliContext): Promise<number> {
 }
 
 export async function runCli(argv: string[], overrides: Partial<CliContext> = {}): Promise<number> {
+  if (argv[0] === "mcp" || argv[0] === "acp-proxy") setLogStream("stderr");
   const appRoot = overrides.appRoot ?? fileURLToPath(new URL("..", import.meta.url));
   const ctx: CliContext = {
     appRoot,
@@ -304,6 +308,33 @@ export async function runCli(argv: string[], overrides: Partial<CliContext> = {}
 
   if (command === "update") {
     return await runUpdate(args, ctx);
+  }
+
+  if (command === "history") {
+    const { parseHistoryArgs, formatHistoryResult, HISTORY_USAGE } = await import("./bridge/history-cli.js");
+    if (args.includes("--help")) { ctx.stdout(HISTORY_USAGE); return 0; }
+    let parsed;
+    try { parsed = parseHistoryArgs(args); }
+    catch { ctx.stderr(HISTORY_USAGE); return 1; }
+    try {
+      const env = { ...ctx.env };
+      const file = resolveEnvFile(parsed.envFile, ctx.appRoot, env, ctx.home, ctx.cwd);
+      if (parsed.envFile && !fs.existsSync(file)) throw new Error();
+      loadEnvIntoProcess(file, env); // CLI only; never mutate the caller environment.
+      const config = loadBrainConfig(env, ctx.home, { readOnly: true });
+      const { queryHistory } = await import("./bridge/history-query.js");
+      const result = queryHistory({ ...config, allowedRoots: config.allowedCwdRoots }, parsed.input);
+      ctx.stdout(parsed.json ? JSON.stringify(result) : formatHistoryResult(result));
+      return result.kind === "error" ? 1 : 0;
+    } catch { ctx.stderr("History configuration/read failed (details omitted)."); return 1; }
+  }
+
+  if (command === "mcp") {
+    setLogStream("stderr");
+    if (args.length) { ctx.stderr("wanda mcp accepts no arguments; configure brain environment explicitly."); return 1; }
+    const { startMcp } = await import("./mcp/entry.js");
+    try { await startMcp(ctx.env); return 0; }
+    catch { ctx.stderr("wanda_mcp_failed"); return 1; }
   }
 
   if (command === "run") {

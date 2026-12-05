@@ -115,8 +115,9 @@ export class SessionManager {
   private stopping = false;
   private sessionInstructionsEnabled: boolean;
   constructor(readonly client: AcpClient, private store: StateStore,
-    private config: Pick<Config, "defaultCwd" | "allowedCwdRoots" | "stateFile" | "cancelTimeoutMs" | "quietNoticeMs"> & Partial<Pick<Config, "locale" | "historyArchiveEnabled" | "contextWarnPercent">> & RecoveryOptions & { asyncOutput?: AsyncOutputOptions; sessionInstructions?: boolean }) {
+    private config: Pick<Config, "defaultCwd" | "allowedCwdRoots" | "stateFile" | "cancelTimeoutMs" | "quietNoticeMs"> & Partial<Pick<Config, "locale" | "historyArchiveEnabled" | "contextWarnPercent" | "mcpEnabled">> & RecoveryOptions & { asyncOutput?: AsyncOutputOptions; sessionInstructions?: boolean }) {
     this.sessionInstructionsEnabled = config.sessionInstructions ?? true;
+    client.configureBrain?.(config);
     this.asyncOutput = new AsyncOutputBuffer({
       onOutput: (chatKey, sessionId, text) => {
         this.archive(chatKey, "assistant", "async", extractOutboundFiles(text).text, sessionId);

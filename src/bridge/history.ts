@@ -1,6 +1,6 @@
 import { constants, closeSync, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readSync,
   readdirSync, realpathSync, writeSync, type Stats } from "node:fs";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { dirname, resolve } from "node:path";
 import { canonicalPath, within } from "../config.js";
 import { log } from "../logger.js";
@@ -170,7 +170,7 @@ function parseQuery(raw: string): Query | HistorySearchResult {
 }
 // Intentionally conservative: no quantified groups, lookaround/backreferences, or repeated variable quantifiers.
 // This rejects nested/ambiguous repetition rather than trying to prove arbitrary JavaScript regexes safe.
-function safeRegex(pattern: string): boolean {
+export function safeRegex(pattern: string): boolean {
   let inClass = false, variable = 0, quantifiers = 0, previous = "";
   for (let i = 0; i < pattern.length; i++) {
     const ch = pattern[i]!;
@@ -198,10 +198,11 @@ function safeRegex(pattern: string): boolean {
   }
   return true;
 }
-interface Row extends Omit<HistoryEntry, "origin"> {
-  ts: string; file: string; line: number; v?: 1 | 2; id?: string; origin?: HistoryOrigin;
+export interface HistoryRow extends Omit<HistoryEntry, "origin"> {
+  ts: string; file: string; line: number; offset: number; anchor: string; truncated?: boolean; v?: 1 | 2; id?: string; origin?: HistoryOrigin;
 }
-function parseRow(line: string, file: string, number: number): Row | undefined {
+type Row = HistoryRow;
+function parseRow(line: string, file: string, number: number, offset: number): Row | undefined {
   try {
     const row = JSON.parse(line) as Partial<Row> | null;
     if (!row || typeof row !== "object" || Array.isArray(row)) return;
@@ -216,10 +217,11 @@ function parseRow(line: string, file: string, number: number): Row | undefined {
       !["message", "async", "partial", "scheduled"].includes(row.kind ?? "") || typeof row.text !== "string" || !row.text.trim() ||
       (row.sessionId !== undefined && typeof row.sessionId !== "string") ||
       (row.threadId !== undefined && (!Number.isSafeInteger(row.threadId) || row.threadId <= 0))) return;
-    return { ...row, text: limitText(redactHistory(row.text), MAX_HISTORY_TEXT_CHARACTERS), file, line: number } as Row;
+    const anchor = row.v === 2 ? row.id! : `v1:${file.slice(0, -6)}:${offset}:${createHash("sha256").update(line).digest("hex").slice(0, 16)}`;
+    return { ...row, text: limitText(redactHistory(row.text), MAX_HISTORY_TEXT_CHARACTERS), file, line: number, offset, anchor } as Row;
   } catch { return; }
 }
-function excerpt(text: string, offset: number, length: number): string {
+export function historyExcerpt(text: string, offset: number, length: number): string {
   const chars = Array.from(text), at = Array.from(text.slice(0, offset)).length;
   const start = Math.max(0, Math.min(at - Math.floor(length / 3), chars.length - length));
   return (start ? "…" : "") + chars.slice(start, start + length).join("") + (start + length < chars.length ? "…" : "");
@@ -228,15 +230,14 @@ function sameConversation(a: Row, b: Row): boolean {
   return a.sessionId ? a.sessionId === b.sessionId : !b.sessionId && a.chatKey === b.chatKey;
 }
 
-/** Read-only search; unsafe, missing and malformed archives are simply ignored. */
-export function searchHistory(options: HistoryOptions, rawQuery: string): HistorySearchResult {
-  const query = parseQuery(rawQuery);
-  if ("kind" in query) return query;
-  const result: Extract<HistorySearchResult, { kind: "ok" }> = { kind: "ok", matches: [], hasMore: false, budgetReached: false };
+/** The sole bounded file reader for legacy Telegram search, CLI and MCP. Undefined rows
+ * are adjacency barriers. No mkdir, repair, index, state writes or implicit whole-file reads. */
+export function scanHistory(options: HistoryOptions, month?: string): { rows: Array<Row | undefined>; budgetReached: boolean; unavailable: boolean } {
+  const result = { rows: [] as Array<Row | undefined>, budgetReached: false, unavailable: false };
   try {
     const loc = location(options, false);
-    const names = readdirSync(loc.directory).filter(name => archiveName.test(name) && (!query.month || name === query.month + ".jsonl")).sort().reverse();
-    const rows: Array<Row | undefined> = [];
+    const names = readdirSync(loc.directory).filter(name => archiveName.test(name) && (!month || name === month + ".jsonl")).sort().reverse();
+    const rows = result.rows;
     let files = 0, bytes = 0;
     for (const name of names) {
       let fd: number | undefined;
@@ -244,7 +245,7 @@ export function searchHistory(options: HistoryOptions, rawQuery: string): Histor
         verifyLocation(loc);
         const path = resolve(loc.directory, name); loc.check(path);
         const before = lstatSync(path);
-        if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1) continue;
+        if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1) { rows.push(undefined); result.unavailable = true; continue; }
         if (files >= MAX_HISTORY_FILES || bytes >= MAX_HISTORY_BYTES) { result.budgetReached = true; break; }
         fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
         const stat = verifyFile(loc, path, fd, before);
@@ -259,17 +260,34 @@ export function searchHistory(options: HistoryOptions, rawQuery: string): Histor
           read += count; bytes += count;
         }
         verifyFile(loc, path, fd, before);
-        const lines = buffer.subarray(0, read).toString("utf8").split("\n");
-        // A budget-limited tail can start inside JSON or a UTF-8 sequence; never parse that fragment.
-        if (start > 0) lines[0] = "";
-        if (lines.at(-1) === "") lines.pop();
-        // A newline is the append boundary, even if an unterminated tail happens to be valid JSON.
-        // Keep a barrier for fragments/malformed rows; concurrent appends wait for the next search.
-        else lines[lines.length - 1] = "";
-        for (let i = lines.length - 1; i >= 0; i--) rows.push(parseRow(lines[i]!, name, start > 0 ? 0 : i + 1));
-      } catch { rows.push(undefined); /* Unsafe files also break adjacency. */ }
+        // Byte offsets are measured in the original file, not UTF-16 characters or redacted text.
+        const fileRows: Array<Row | undefined> = [];
+        let at = 0, number = 1;
+        while (at < read) {
+          const end = buffer.indexOf(10, at);
+          if (end < 0 || end >= read) { fileRows.push(undefined); break; }
+          let row: Row | undefined;
+          if (!(start > 0 && at === 0)) {
+            try { row = parseRow(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(buffer.subarray(at, end)), name,
+              start > 0 ? 0 : number, start + at); } catch { /* Invalid UTF-8 is also a barrier. */ }
+          }
+          if (row || fileRows.length === 0 || fileRows.at(-1) !== undefined) fileRows.push(row);
+          at = end + 1; number++;
+        }
+        for (let i = fileRows.length - 1; i >= 0; i--) rows.push(fileRows[i]);
+      } catch { rows.push(undefined); result.unavailable = true; }
       finally { close(fd); }
     }
+  } catch { result.unavailable = true; }
+  return result;
+}
+
+/** Legacy Telegram syntax/order/context and archive-disabled local reads remain unchanged. */
+export function searchHistory(options: HistoryOptions, rawQuery: string): HistorySearchResult {
+  const query = parseQuery(rawQuery);
+  if ("kind" in query) return query;
+  const { rows, budgetReached } = scanHistory(options, query.month);
+  const result: Extract<HistorySearchResult, { kind: "ok" }> = { kind: "ok", matches: [], hasMore: false, budgetReached };
     for (let i = 0; i < rows.length; i++) {
       const row = rows[i]; if (!row) continue;
       const at = query.regex ? query.regex.exec(row.text)?.index ?? -1 : row.text.toLowerCase().indexOf(query.keyword!);
@@ -286,11 +304,10 @@ export function searchHistory(options: HistoryOptions, rawQuery: string): Histor
       const preferred = row.role === "user" ? -1 : 1;
       const context = neighbor(preferred) ?? neighbor(-preferred);
       result.matches.push({ ts: row.ts, role: row.role, chatKey: row.chatKey, threadId: row.threadId,
-        sessionId: row.sessionId, kind: row.kind, excerpt: excerpt(row.text, at, 200),
+        sessionId: row.sessionId, kind: row.kind, excerpt: historyExcerpt(row.text, at, 200),
         ...(row.v === 2 ? { v: 2 as const, id: row.id, origin: row.origin } : {}),
-        ...(context ? { contextRole: context.role, contextExcerpt: excerpt(context.text, 0, 100) } : {}),
+        ...(context ? { contextRole: context.role, contextExcerpt: historyExcerpt(context.text, 0, 100) } : {}),
         file: row.file, ...(row.line ? { line: row.line } : {}) });
     }
-  } catch { /* Missing/unsafe archive paths are not errors in the chat UI. */ }
   return result;
 }

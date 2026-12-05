@@ -1,0 +1,52 @@
+import type { HistoryQuery, HistoryQueryResult } from "./history-query.js";
+
+export const HISTORY_USAGE = "wanda history search <terms> [--session-id ID] | scroll --session-id ID --anchor ANCHOR [--window 0..20] | sessions [--limit 1..20]\nOptions: --after ISO|7d --before ISO|24h --include-internal --exclude-session-id ID --include-current --json --env-file PATH";
+export function parseHistoryArgs(args: string[]): { input: HistoryQuery; json: boolean; envFile?: string } {
+  const [mode, ...rest] = args;
+  if (!["search", "scroll", "sessions"].includes(mode ?? "")) throw new Error("invalid_arguments");
+  const input: HistoryQuery = {}, positional: string[] = [], seen = new Set<string>();
+  let json = false, envFile: string | undefined;
+  const keys = { "--query": "query", "--session-id": "sessionId", "--anchor": "anchor", "--window": "window",
+    "--limit": "limit", "--after": "after", "--before": "before", "--exclude-session-id": "excludeSessionId" } as const;
+  for (let i = 0; i < rest.length; i++) {
+    const arg = rest[i]!;
+    if (arg === "--") { positional.push(...rest.slice(i + 1)); break; }
+    if (!arg.startsWith("--")) { positional.push(arg); continue; }
+    if (seen.has(arg)) throw new Error("invalid_arguments"); seen.add(arg);
+    if (arg === "--json") { json = true; continue; }
+    if (arg === "--include-internal") { input.includeInternal = true; continue; }
+    if (arg === "--include-current") { input.excludeSessionId = null; continue; }
+    if (arg !== "--env-file" && !Object.hasOwn(keys, arg)) throw new Error("invalid_arguments");
+    const value = rest[++i]; if (!value || value.startsWith("--")) throw new Error("invalid_arguments");
+    if (arg === "--env-file") { envFile = value; continue; }
+    const key = keys[arg as keyof typeof keys];
+    if (key === "window" || key === "limit") {
+      if (!/^\d+$/.test(value)) throw new Error("invalid_arguments"); input[key] = Number(value);
+    } else input[key] = value;
+  }
+  if (seen.has("--include-current") && seen.has("--exclude-session-id")) throw new Error("invalid_arguments");
+  if (mode === "search") {
+    if (input.query && positional.length) throw new Error("invalid_arguments");
+    input.query ??= positional.join(" ");
+    if (!input.query.trim() || input.anchor || input.window !== undefined) throw new Error("invalid_arguments");
+  } else if (mode === "scroll") {
+    if (positional.length) {
+      if (positional.length !== 2 || input.sessionId || input.anchor) throw new Error("invalid_arguments");
+      [input.sessionId, input.anchor] = positional;
+    }
+    if (!input.sessionId || !input.anchor || input.query || input.limit !== undefined) throw new Error("invalid_arguments");
+  } else if (positional.length || input.query || input.sessionId || input.anchor || input.window !== undefined) throw new Error("invalid_arguments");
+  return { input, json, envFile };
+}
+export function formatHistoryResult(result: HistoryQueryResult): string {
+  if (result.kind === "error") return "History: " + result.error + (result.budgetReached ? " (search budget reached; result incomplete)" : "");
+  const lines = [`History ${result.mode} · bounded archive${result.after ? " · after " + result.after : ""}${result.before ? " · before " + result.before : ""}`];
+  for (const row of result.messages ?? []) lines.push(`${row.ts} · ${row.chatKey} · ${row.origin} · ${row.role}/${row.kind}\nSession: ${row.sessionId ?? "unknown"}\nAnchor: ${row.anchor}\n${row.text}`);
+  for (const row of result.sessions ?? []) lines.push(`${row.firstAt} → ${row.lastAt} · ${row.chatKey} · ${row.origin}\nSession: ${row.sessionId ?? row.groupId} · ${row.messageCount} observed messages\n${row.cwd ?? ""}\nFirst: ${row.first}\nLast: ${row.last}\nAnchor: ${row.latestAnchor}`);
+  if (!(result.messages?.length || result.sessions?.length)) lines.push("No matching archived messages/sessions.");
+  if (result.mode === "scroll") lines.push(`hasBefore=${result.hasBefore} hasAfter=${result.hasAfter}`);
+  if (result.hasMore) lines.push("More results exist; narrow the query or scroll using an anchor.");
+  if (result.budgetReached) lines.push("Search budget reached; results and counts are incomplete.");
+  if (result.unavailable) lines.push("Some archive paths are missing or unsafe; results may be incomplete.");
+  return lines.join("\n\n");
+}

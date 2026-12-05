@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { attachBrainMcp, buildBrainMcp, type StdioMcpServer } from "./brain-mcp.js";
 import { readFileSync } from "node:fs";
 import { parseEnv } from "node:util";
 import { StringDecoder } from "node:string_decoder";
@@ -40,7 +41,7 @@ export async function* ndjsonFrames(input: Readable, limit = MAX_FRAME_BYTES): A
 
 /** Single-consumer serial queue: the pump never reads the next frame until this
  * write AND any drain complete. Thus pending output cannot grow without bound. */
-async function writeSerial(output: Writable, data: string | Buffer): Promise<void> {
+export async function writeSerial(output: Writable, data: string | Buffer): Promise<void> {
   await new Promise<void>((resolve, reject) => {
     let written = false, drained = false;
     const cleanup = () => { output.off("error", failed); output.off("close", closed); output.off("drain", drain); };
@@ -76,7 +77,9 @@ type ObjectValue = Record<string, unknown>;
 function object(value: unknown): ObjectValue | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as ObjectValue : undefined;
 }
-function rpcId(value: unknown): value is RpcId { return typeof value === "string" || typeof value === "number"; }
+function rpcId(value: unknown): value is RpcId {
+  return typeof value === "string" || typeof value === "number" && Number.isFinite(value) && Math.abs(value) <= Number.MAX_SAFE_INTEGER;
+}
 function parse(frame: string): ObjectValue | undefined { try { return object(JSON.parse(frame)); } catch { return; } }
 function boundedSet<K, V>(map: Map<K, V>, key: K, value: V): void {
   map.delete(key); map.set(key, value);
@@ -94,9 +97,11 @@ export class AcpProxy {
   private readonly prompts = new Map<RpcId, ActivePrompt>();
   private readonly current = new Map<string, RpcId>();
   private readonly brain;
+  private readonly brainMcp?: StdioMcpServer;
   constructor(private readonly config: BrainConfig) {
     this.brain = { defaultCwd: config.defaultCwd, allowedRoots: config.allowedCwdRoots,
       stateFile: config.stateFile, historyArchiveEnabled: config.historyArchiveEnabled };
+    this.brainMcp = buildBrainMcp(config);
   }
   private archive(sessionId: string, cwd: string, role: "user" | "assistant", text: string, kind: HistoryKind): void {
     appendHistory(this.brain, { sessionId, cwd, role, text, kind, origin: "interactive", chatKey: this.config.proxySource });
@@ -110,10 +115,16 @@ export class AcpProxy {
   }
   upstream = (frame: string): string => {
     const message = parse(frame), params = object(message?.params);
-    if (!message || !params) return frame;
+    if (!message || message.jsonrpc !== "2.0" || !params || "result" in message || "error" in message) return frame;
     const id = message.id, sessionId = params.sessionId;
     if ((message.method === "session/new" || message.method === "session/load" || message.method === "session/resume") && rpcId(id)) {
       if (typeof params.cwd === "string" && (message.method === "session/new" || typeof sessionId === "string")) {
+        const mounted = attachBrainMcp(params, this.brainMcp);
+        if (mounted !== params) {
+          const next = JSON.stringify({ ...message, params: mounted }) + (frame.endsWith("\r\n") ? "\r\n" : frame.endsWith("\n") ? "\n" : "");
+          if (Buffer.byteLength(next) <= MAX_FRAME_BYTES) frame = next;
+          else log("mcp_mount_unavailable"); // Keep normal session setup, never retry/replay it.
+        }
         boundedSet(this.pending, id, { cwd: params.cwd, restore: message.method !== "session/new",
           sessionId: typeof sessionId === "string" ? sessionId : undefined });
       }
