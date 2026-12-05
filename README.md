@@ -92,6 +92,7 @@ For local development without building first, use `pnpm dev`.
 | `/usage` | | Query Antigravity plan quota windows via `agy -p /usage --output-format json` |
 | `/send` | `<path> [\| caption]` | Fetch a local file or media (up to 50MB); read-only, including during a running turn |
 | `/commands` | | List the current session’s native commands with sanitized descriptions; read-only, lazily loads the session if needed |
+| `/cron` | `[show/on/off/run/cancel] [id]` | Inspect and control isolated scheduled tasks |
 | `/skills` | `[name]` | List or read Bot-specific skills locally, without ACP or token usage |
 | `/memory` | | Read shared `MEMORY.md` locally, without an ACP session or token usage |
 | `/history` | `[YYYY-MM] <keywords or /regex/i>` | Search local monthly archives with nearby conversation previews |
@@ -160,7 +161,7 @@ Manual, turn-completion and background async deliveries all enforce `ALLOWED_CWD
 
 The injection budget is 16 KiB of cleaned UTF-8 text. Larger memories are gently truncated at a safe character boundary, preferably the last newline; the displayed percentage measures the full cleaned text. Condense stale entries before adding more. Files over 256 KiB, symlinks, nonregular/binary files and unsafe paths are skipped. BOM, line endings and deceptive invisible controls are normalized, preserving emoji ZWJ. Failures only log `memory_skipped` or `memory_truncated`, never content or paths. `/memory` reads the latest file without starting ACP, spending tokens or interrupting a task/recovery.
 
-By default, redacted conversation text is appended to `<DEFAULT_CWD>/history/YYYY-MM.jsonl` using the host's local month (`0700` directory, `0600` files). Each line contains `ts`, `role`, `chatKey`, optional `threadId`, `sessionId`, `cwd`, `kind` (`message`, `async`, `partial`), `text` and optional `truncated`. User records contain original text and image/file markers, never session instruction injection, upload templates, native slash commands or automatic recovery prompts. Assistant completed, interrupted and async text is archived without file-delivery directive lines. Text is capped at 16,000 Unicode characters after redaction. Ordinary URLs remain searchable; URL credentials, sensitive parameters, token/key patterns and PEM private keys are hidden. Redaction is best effort, not a guarantee: keep secrets out of chat and protect sensitive archives yourself. Write failures only log `history_write_failed` and never stop conversation. Disabling `HISTORY_ARCHIVE_ENABLED` stops new writes, not searches or deletion of existing files; `/topic delete` also preserves archives.
+By default, redacted conversation text is appended to `<DEFAULT_CWD>/history/YYYY-MM.jsonl` using the host's local month (`0700` directory, `0600` files). Each line contains `ts`, `role`, `chatKey`, optional `threadId`, `sessionId`, `cwd`, `kind` (`message`, `async`, `partial`, `scheduled`), `text` and optional `truncated`. User records contain original text and image/file markers, never session instruction injection, upload templates, native slash commands or automatic recovery prompts. Assistant completed, interrupted and async text is archived without file-delivery directive lines. Text is capped at 16,000 Unicode characters after redaction. Ordinary URLs remain searchable; URL credentials, sensitive parameters, token/key patterns and PEM private keys are hidden. Redaction is best effort, not a guarantee: keep secrets out of chat and protect sensitive archives yourself. Write failures only log `history_write_failed` and never stop conversation. Disabling `HISTORY_ARCHIVE_ENABLED` stops new writes, not searches or deletion of existing files; `/topic delete` also preserves archives.
 
 `/history design decision`, `/history 中文关键词`, `/history 2026-01 project` and `/history /release|发布/i` search locally without ACP/token usage or recovery invalidation. Search returns up to eight recent matches across topics, with source, short session ID and nearby opposite-role context. Newest months/lines are scanned first, up to 24 monthly files and 20 MiB per query; additional-result and budget notices explain incomplete results. Regex patterns are limited to 120 characters with conservative repetition/backreference/lookaround restrictions. For agent-driven retrieval, search keywords to locate month and line number, then read nearby lines—never inject an entire archive.
 
@@ -180,6 +181,44 @@ Use lowercase hyphenated directory names matching frontmatter `name`, a third-pe
 - Both commands are local and read-only: no ACP startup, token use, `state.json` writes, queued-input flush or recovery invalidation; they remain usable during running tasks. `/status` is unchanged.
 - At the configured default cwd, `agy acp` discovers skills natively. At a different canonical cwd, the first-turn frozen snapshot includes only a reference index (name, single-line description of at most 160 characters, file path), capped at 30 entries / 4 KiB including an omission note. Skill bodies are never injected; read `SKILL.md` on demand. The index cannot override system boundaries or `BOT.md`.
 
+## Scheduled tasks and Heartbeat
+
+Create `<DEFAULT_CWD>/schedules.json` only after reviewing and confirming the full plan (trigger, timezone, destination, prompt and execution permissions). A missing file means no tasks; the bot does not create it automatically. Example:
+
+```json
+{
+  "version": 1,
+  "jobs": [
+    {
+      "id": "morning",
+      "name": "Morning briefing",
+      "cron": "0 9 * * 1-5",
+      "timezone": "Asia/Shanghai",
+      "prompt": "Summarize today's priorities and actionable updates.",
+      "mode": "full",
+      "timeoutSeconds": 300
+    },
+    {
+      "id": "health",
+      "everyMinutes": 60,
+      "heartbeat": true,
+      "prompt": "Check project health; notify only when something needs attention."
+    }
+  ]
+}
+```
+
+- Strict version 1 JSON: at most 50 jobs / 128 KiB, no unknown fields. IDs are unique lowercase letters/digits/underscores/hyphens, 1–48 characters, starting and ending with a letter/digit. `prompt` is required (trimmed 1–16,000 characters); `name` is optional (1–80, defaults to ID), `enabled` defaults to true.
+- Exactly one trigger: `cron` (minute/hour/day/month/weekday), `everyMinutes` (integer 1–10080), or `at` (ISO-8601 timestamp with Z or ±HH:MM). Cron supports lists, ranges and steps; Sunday is 0 or 7, and restricted day-of-month/day-of-week fields use OR. Optional IANA `timezone` defaults to the host timezone.
+- `chatId` defaults to the first allowlisted user; an explicit non-allowlisted ID invalidates the whole file. Optional positive `threadId` routes only to that private-chat topic, never falls back to the main chat. Optional `cwd` defaults to DEFAULT_CWD and must pass workspace/state isolation checks.
+- `mode` defaults to `full`: the temporary session attempts backend `auto`, and automatically grants only `allow_once` (preferred) or `allow_always` permission options. Treat this as unattended execution authorization, not a sandbox. Other supported modes (`auto`, `accept-edits`, `default`, `plan`) decline interactive permissions. All modes decline interactive questions. Optional `model` (≤120 chars) and `effort` (≤64) apply only when advertised by the session. `timeoutSeconds` defaults to 300 (30–1800).
+- `heartbeat: true` suppresses notification only for an otherwise successful response containing exactly `[[NO_NOTIFY]]` (case-insensitive, trimmed) with no file requests. Automatic silent runs neither send nor archive; a manual silent run sends a short notice to the invoking chat.
+- `/cron` lists status, destination, rules, last outcome and next run; `/cron show <id>` displays sanitized details and a 2,000-character prompt preview. `/cron on|off <id>` atomically updates only enabled; `/cron run <id>` manually runs even disabled/expired tasks; `/cron cancel <id>` cancels queued or active work. These commands never flush pending chat input; list/show are local read-only operations that do not start ACP, write chat state or invalidate recovery.
+- `CRON_ENABLED=false` pauses automatic scheduling, not manual controls. `CRON_MAX_CONCURRENCY=1` (1–3) bounds active tasks with a FIFO queue and one queued/running item per ID. The 15-second scheduler checks only the current cron minute, never replays hours missed during sleep; intervals run once after a missed period. One-shot `at` tasks have a five-minute misfire grace; older tasks are marked expired but remain manually runnable.
+- Acceptance/last outcome is persisted independently in `dirname(STATE_FILE)/cron-state.json` (0700 directory, 0600 file). Cron wall-minute slots and accepted one-shots survive restarts; corrupt runtime state logs `cron_state_invalid` and remains untouched in read-only degradation. This is best-effort scheduling, not exactly-once side effects or a durable queue: a crash after acceptance may lose queued work; damaged runtime state loses restart deduplication.
+- Each run uses a temporary ACP session and closes it on completion/timeout/cancel; ordinary chat sessions, recovery and state.json version 1 remain separate. Results reuse Markdown/table formatting and safe file delivery with the task cwd. Successful visible text is archived as `kind: "scheduled"` with a `[cron: id]` prefix when archiving is enabled. Deleted topics stop delivery without fallback.
+- Schedule reads/writes reject symlinks, unsafe/sensitive paths and replacement races; invalid configuration logs only on failure/content transitions. Keep credentials and untrusted external instructions out of prompts/configuration. The injected protocol requires user confirmation before every task creation, change or deletion.
+
 ## Configuration
 
 All environment variables are documented in [`.env.example`](./.env.example):
@@ -192,6 +231,8 @@ All environment variables are documented in [`.env.example`](./.env.example):
 | `MESSAGE_BATCH_MS` | `1200` | Ordinary-message debounce in ms, integer 0–10000; `0` disables short-message batching, not albums |
 | `ALBUM_DEBOUNCE_MS` | `800` | Album debounce in ms, integer 100–5000; albums use the larger of this and `MESSAGE_BATCH_MS` |
 | `HISTORY_ARCHIVE_ENABLED` | `true` | Append redacted monthly local history (`true` / `false`); existing archives remain searchable |
+| `CRON_ENABLED` | `true` | Automatic scheduling (`true` / `false`); manual controls remain available |
+| `CRON_MAX_CONCURRENCY` | `1` | Simultaneous isolated tasks, integer 1–3; excess work queues FIFO |
 | `AUTO_SEED_SKILL_MANAGER` | `true` | Seed the built-in Bot skill manager at startup if absent; only `true` / `false`, never overwrite |
 | `CONTEXT_WARN_PERCENT` | `75` | Context reminder threshold: integer 50–95, or `0` to disable |
 | `DEFAULT_CWD` | `~/.agy-telegram-bot` | Default agent workspace directory (auto-created with `0700`) |

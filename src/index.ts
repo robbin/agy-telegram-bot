@@ -7,6 +7,7 @@ import { seedSkillManager } from "./bridge/skills.js";
 import { StdioTransport } from "./acp/transport.js";
 import { RpcAcpClient } from "./acp/client.js";
 import { StateStore } from "./bridge/state-store.js";
+import { CronScheduler } from "./bridge/cron.js";
 import { SessionManager } from "./bridge/session-manager.js";
 import { createTelegramBot } from "./telegram/bot.js";
 
@@ -40,12 +41,14 @@ export async function main(): Promise<void> {
   }), config.startupTimeoutMs);
   const manager = new SessionManager(client, store, config);
   const telegram = createTelegramBot(config, manager, () => ({ version, pid: client.pid, connected: client.connected }));
+  const scheduler = new CronScheduler(config, manager, telegram.deliverScheduledResult);
+  telegram.setCronScheduler(scheduler);
   let stopping: Promise<void> | undefined;
   const shutdown = () => {
     stopping ??= (async () => {
       telegram.abortPendingOperations();
       const polling = telegram.bot.isRunning() ? telegram.bot.stop() : Promise.resolve();
-      try { await manager.dispose(); } finally { await polling; await telegram.dispose(); }
+      try { await scheduler.stop(); await manager.dispose(); } finally { await polling; await telegram.dispose(); }
       log("stopped");
     })();
     return stopping;
@@ -57,6 +60,7 @@ export async function main(): Promise<void> {
     if (stopping) return;
     await telegram.registerCommands();
     if (stopping) return;
+    scheduler.start();
     log("started", { pid: client.pid });
     await telegram.bot.start({ allowed_updates: ["message", "callback_query"] });
   } finally {

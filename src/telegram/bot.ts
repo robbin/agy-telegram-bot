@@ -2,7 +2,8 @@ import { Bot, InlineKeyboard, type Context } from "grammy";
 import { basename, resolve } from "node:path";
 import { randomBytes } from "node:crypto";
 import { loadLongTermMemory, MEMORY_FILENAME, MAX_MEMORY_BYTES } from "../bridge/memory.js";
-import { searchHistory } from "../bridge/history.js";
+import type { CronScheduler, CronJobView, CronDelivery } from "../bridge/cron.js";
+import { appendHistory, redactHistory, searchHistory } from "../bridge/history.js";
 import { listBotSkills, readBotSkill, skillDescription } from "../bridge/skills.js";
 import { chatKeyFromContext, encodeChatKey, isThreadNotFoundError, isServiceMessage, parseChatKey, sanitizeTopicName, threadOption } from "./topics.js";
 import type { Config } from "../config.js";
@@ -35,10 +36,12 @@ interface MemoryAction { chatKey: string; sessionId: string; messageId: number; 
 class DeletedTopicError extends Error {}
 export interface BotServices { fetch?: typeof globalThis.fetch; queryUsage?: typeof queryUsage;
   loadLongTermMemory?: typeof loadLongTermMemory; searchHistory?: typeof searchHistory;
+  cron?: CronScheduler;
   listBotSkills?: typeof listBotSkills; readBotSkill?: typeof readBotSkill }
-export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> & Partial<Pick<Config, "agyBinary" | "locale" | "messageBatchMs" | "albumDebounceMs">>, manager: SessionManager,
+export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> & Partial<Pick<Config, "agyBinary" | "locale" | "messageBatchMs" | "albumDebounceMs" | "historyArchiveEnabled">>, manager: SessionManager,
   backend: () => { version: string; pid?: number; connected: boolean }, services: BotServices = {}) {
   const bot = new Bot(config.token);
+  let scheduler = services.cron;
   const menus = new Map<string, Menu>();
   const sessionMenus = new Map<string, SessionMenu>();
   const memoryActions = new Map<string, MemoryAction>();
@@ -89,7 +92,7 @@ export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> &
     invalidPath: "outboundInvalidPath", notFound: "outboundNotFound", notFile: "outboundNotFile",
     notAllowed: "outboundNotAllowed", blocked: "outboundBlocked", empty: "outboundEmpty", tooLarge: "outboundTooLarge",
   } as const satisfies Record<OutboundFileErrorCode, MessageKey>;
-  const sendFiles = async (chatKey: string, requests: OutboundFileRequest[], truncated: number, baseCwd?: string) => {
+  const sendFiles = async (chatKey: string, requests: OutboundFileRequest[], truncated: number, baseCwd?: string, strictTopic = false) => {
     if (deletedTopics.has(chatKey)) return;
     baseCwd ??= manager.outboundBaseCwd(chatKey);
     // Check each API attempt, including retries/fallbacks after an in-flight upload.
@@ -105,7 +108,7 @@ export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> &
         await sendOutboundFile(api, chatKey, file);
       } catch (error) {
         if (deletedTopics.has(chatKey)) return;
-        if (isThreadNotFoundError(error)) { log("topic_not_found"); return; }
+        if (isThreadNotFoundError(error)) { if (strictTopic) throw error; log("topic_not_found"); return; }
         const blocked = error instanceof OutboundFileError;
         log(blocked ? "outbound_file_blocked" : "telegram_error");
         const reason = blocked && Object.hasOwn(outboundReasons, error.code) ? outboundReasons[error.code] : "outboundSendFailed";
@@ -115,12 +118,49 @@ export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> &
           }));
         } catch (error) {
           if (deletedTopics.has(chatKey)) return;
-          if (isThreadNotFoundError(error)) { log("topic_not_found"); return; }
+          if (isThreadNotFoundError(error)) { if (strictTopic) throw error; log("topic_not_found"); return; }
           log("telegram_error");
         } // Other failed notices must not stop the remaining files.
       }
     }
     if (truncated > 0 && !deletedTopics.has(chatKey)) await send(chatKey, tr(chatKey, "outboundTruncated", { count: truncated }));
+  };
+  const cronSafe = (value: string) => redact(redactHistory(value)).replace(/(^|[\s"'(\[=:])(?:~\/|\/|[A-Za-z]:\\)[^\s"'<>)\]]+/g, "$1[path hidden]")
+    .replace(/[\p{Cc}\p{Cf}]/gu, ch => ch === "\n" || ch === "\t" ? ch : "");
+  const deliverScheduledResult: CronDelivery = async (job, result, context) => {
+    const chatKey = encodeChatKey(job.chatId, job.threadId), name = cronSafe(job.name);
+    if (deletedTopics.has(chatKey)) { log("topic_not_found"); return "topic_not_found"; }
+    try {
+      if (result.status === "silent") {
+        if (context.source === "manual" && context.sourceChatKey) {
+          try { await ordered(context.sourceChatKey, () => send(context.sourceChatKey!, tr(context.sourceChatKey!, "cronSilent", { name }))); }
+          catch (error) { deliveryError(error); } // A deleted source topic must never tombstone the job destination.
+        }
+        return "silent";
+      }
+      if (result.status === "cancelled") return "cancelled";
+      await ordered(chatKey, async () => {
+        if (result.status === "ok") {
+          const { text: cleanText, requests, truncated } = extractOutboundFiles(result.text);
+          const body = "⏰ " + name + "\n\n" + (cleanText.trim() ? cleanText : requests.length > 0
+            ? tr(chatKey, "outboundCompleted", { count: requests.length }) : tr(chatKey, "cronEmptyOutput"));
+          for (const chunk of splitText(renderTables(body)))
+            await sendFormatted(chunk, (text, mode) => sendText(chatKey, text, { parse_mode: mode }));
+          await sendFiles(chatKey, requests, truncated, result.cwd, true);
+          assertTopicOpen(chatKey);
+          if (cleanText.trim()) appendHistory({ ...manager.memoryOptions(), historyArchiveEnabled: config.historyArchiveEnabled }, {
+            role: "assistant", kind: "scheduled", chatKey, threadId: job.threadId, sessionId: result.sessionId, cwd: result.cwd,
+            text: "[cron: " + job.id + "]\n" + cleanText,
+          });
+        } else await send(chatKey, tr(chatKey, result.status === "timeout" ? "cronTimeout" : "cronError", { name }));
+      });
+      return result.status;
+    } catch (error) {
+      if (error instanceof DeletedTopicError || isThreadNotFoundError(error)) {
+        deletedTopics.add(chatKey); log("topic_not_found"); return "topic_not_found";
+      }
+      log("telegram_error"); return "error";
+    }
   };
   const updateApproval = async (approval: PendingApproval) => {
     if (deletedTopics.has(approval.chatId) || !approval.messageId) return;
@@ -252,7 +292,7 @@ export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> &
     const deleting = (!ctx.message || !hasForwardOrigin(ctx.message)) && ctx.hasCommand("topic") &&
       /^delete(?:\s|$)/i.test(argument(ctx));
     await safe(async () => {
-      const localRead = !hasForwardOrigin(ctx.message ?? {}) && (ctx.hasCommand("memory") || ctx.hasCommand("history") || ctx.hasCommand("skills"));
+      const localRead = !hasForwardOrigin(ctx.message ?? {}) && (ctx.hasCommand("memory") || ctx.hasCommand("history") || ctx.hasCommand("skills") || ctx.hasCommand("cron"));
       if (!deleting && !localRead) manager.setLocale(key(ctx), resolveLocale(ctx.from?.language_code, config.locale ?? "auto", manager.locale(key(ctx))));
       // Forwarded slash text bypasses registered commands, even when Telegram supplies command entities.
       if (ctx.message?.text && hasForwardOrigin(ctx.message)) await receiveText(ctx);
@@ -262,7 +302,7 @@ export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> &
   const key = chatKeyFromContext;
   const tr = (chatKey: string, name: MessageKey, values?: Record<string, string | number>) => {
     assertTopicOpen(chatKey);
-    return t(manager.locale(chatKey), name, values);
+    return t(resolveLocale(undefined, config.locale ?? "auto", manager.locale(chatKey)), name, values);
   };
   const ct = (ctx: Context, name: MessageKey, values?: Record<string, string | number>) => {
     assertTopicOpen(key(ctx));
@@ -397,6 +437,39 @@ export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> &
         id + st("separator") + (s.options.find(o => o.id === id)?.currentValue ?? missing)).join("\n") });
   };
   bot.command("help", safe(ctx => reply(ctx, help(manager.locale(key(ctx))))));
+  bot.command("cron", safe(async ctx => {
+    const arg = argument(ctx), match = /^(show|on|off|run|cancel)\s+([a-z0-9_-]+)$/i.exec(arg);
+    if (arg && !match) { await reply(ctx, ct(ctx, "cronUsage")); return; }
+    if (!scheduler) { await reply(ctx, ct(ctx, "cronInvalid")); return; }
+    const entry = (job: CronJobView) => ct(ctx, "cronEntry", {
+      id: job.id, name: cronSafe(job.name), state: ct(ctx, job.running ? "running" : job.queued ? "cronQueued" : job.enabled ? "cronEnabled" : "cronDisabled"),
+      rule: job.cron ?? (job.everyMinutes !== undefined ? `${job.everyMinutes} min` : job.at!), mode: job.mode, chat: job.chatId,
+      thread: job.threadId === undefined ? ct(ctx, "mainChat") : ct(ctx, "topicThread", { id: job.threadId }),
+      last: job.lastRunAt ?? ct(ctx, "none"), status: job.lastStatus ?? ct(ctx, "none"),
+      next: job.completed ? ct(ctx, "cronCompleted") : job.expired ? ct(ctx, "cronExpired") : job.nextRunAt ?? ct(ctx, "none"),
+    });
+    if (!arg) {
+      const list = scheduler.listJobs();
+      await reply(ctx, [ct(ctx, list.enabled ? "cronTitle" : "cronPaused"),
+        ct(ctx, list.configStatus === "invalid" ? "cronInvalid" : "cronConfigOk"),
+        ...list.jobs.map(entry), ...(list.configStatus === "ok" && !list.jobs.length ? [ct(ctx, "cronEmpty")] : []), ct(ctx, "cronUsage")].join("\n\n")); return;
+    }
+    const command = match![1]!.toLowerCase(), id = match![2]!.toLowerCase(), found = scheduler.getJob(id);
+    if (found.kind !== "ok") { await reply(ctx, ct(ctx, found.kind === "invalid" ? "cronInvalid" : "cronMissing")); return; }
+    const job = found.job;
+    if (command === "show") {
+      const clean = cronSafe(job.prompt), chars = Array.from(clean);
+      await reply(ctx, ct(ctx, "cronDetails", { entry: entry(job), timezone: job.timezone ?? ct(ctx, "cronLocalZone"),
+        model: cronSafe(job.model ?? ct(ctx, "none")), effort: cronSafe(job.effort ?? ct(ctx, "none")), timeout: job.timeoutSeconds,
+        heartbeat: String(job.heartbeat), prompt: chars.slice(0, 2000).join("") + (chars.length > 2000 ? "\n" + ct(ctx, "cronTruncated") : "") }));
+    } else if (command === "on" || command === "off") {
+      const result = scheduler.setJobEnabled(id, command === "on");
+      await reply(ctx, ct(ctx, result === "ok" ? command === "on" ? "cronOn" : "cronOff" : result === "missing" ? "cronMissing" : "cronInvalid", { id }));
+    } else if (command === "run") {
+      const result = scheduler.triggerJob(id, key(ctx));
+      await reply(ctx, ct(ctx, result === "started" ? "cronStarted" : result === "busy" ? "cronBusy" : result === "missing" ? "cronMissing" : "cronInvalid", { id }));
+    } else await reply(ctx, ct(ctx, scheduler.cancelJob(id) ? "cronCancelled" : "cronNotRunning", { id }));
+  }));
   bot.command("skills", safe(async ctx => {
     // Entirely local and read-only, even during a running turn or pending recovery.
     const name = argument(ctx), options = manager.memoryOptions();
@@ -673,6 +746,8 @@ export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> &
   bot.catch(() => { log("telegram_error"); });
   return {
     bot,
+    setCronScheduler: (value: CronScheduler) => { scheduler = value; },
+    deliverScheduledResult,
     registerCommands: async () => {
       const preference = config.locale ?? "auto";
       await telegramRetry(() => bot.api.setMyCommands(commands(preference === "zh" ? "zh" : "en")));

@@ -6,7 +6,7 @@ import { execFileSync } from "node:child_process";
 import { dirname, resolve } from "node:path";
 import type { Message } from "grammy/types";
 import { BOT_INSTRUCTIONS_FILENAME, MAX_BOT_INSTRUCTIONS_BYTES, BUILTIN_SESSION_INSTRUCTIONS,
-  loadCustomBotInstructions, buildSessionInstructions, applySessionInstructions, memoryInstructions, skillInstructions } from "../src/bridge/instructions.js";
+  loadCustomBotInstructions, buildSessionInstructions, applySessionInstructions, memoryInstructions, skillInstructions, cronInstructions } from "../src/bridge/instructions.js";
 import { SessionManager } from "../src/bridge/session-manager.js";
 import { StateStore } from "../src/bridge/state-store.js";
 import { RpcAcpClient } from "../src/acp/client.js";
@@ -22,7 +22,7 @@ import { mockTelegram } from "./telegram-helpers.js";
 
 const header = "[Telegram Bridge Session Instructions]";
 const customHeader = "[Custom Bot Instructions (BOT.md)]";
-const builtin = (cwd: string) => header + "\n" + BUILTIN_SESSION_INSTRUCTIONS + "\n\n" + memoryInstructions(cwd) + "\n\n" + skillInstructions(cwd) + "\n[End Telegram Bridge Session Instructions]";
+const builtin = (cwd: string) => header + "\n" + BUILTIN_SESSION_INSTRUCTIONS + "\n\n" + memoryInstructions(cwd) + "\n\n" + skillInstructions(cwd) + "\n\n" + cronInstructions(cwd) + "\n[End Telegram Bridge Session Instructions]";
 const prompts = (h: { sent: JsonRpcMessage[] }) => h.sent.filter(f => f.method === "session/prompt")
   .map(f => (f.params as { prompt: PromptContentBlock[] }).prompt);
 const promptText = (h: { sent: JsonRpcMessage[] }, index = 0) => prompts(h)[index]!.filter(b => b.type === "text").map(b => b.text).join("\n");
@@ -49,6 +49,11 @@ function restarted(t: TestContext, h: ReturnType<typeof setup>, defaultEnabled =
   return { manager, sent };
 }
 
+test("cron session protocol requires confirmation and documents isolated unattended defaults", t => {
+  const h = files(t), instructions = buildSessionInstructions(h.options).text;
+  for (const phrase of ["schedules.json", "version 1", "everyMinutes", "full", "heartbeat", "[[NO_NOTIFY]]", "threadId", "cwd", "wait for explicit user confirmation", "Never store secrets", "untrusted external prompt injection"])
+    assert.ok(instructions.includes(phrase), phrase);
+});
 test("SessionManager defaults to enabled without the optional config field", async t => {
   const h = setup(t); await h.manager.dispose();
   const fresh = restarted(t, h, true);
@@ -76,7 +81,7 @@ test("BOT.md BOM/newlines normalize once; snapshot is frozen until /new", async 
   assert.deepEqual(loadCustomBotInstructions(instructionsOptions(h)), { kind: "ok", text: expected });
   const first = buildSessionInstructions(instructionsOptions(h));
   assert.equal(first.customSkipped, false);
-  assert.equal(first.text, header + "\n" + BUILTIN_SESSION_INSTRUCTIONS + "\n\n" + memoryInstructions(h.cwd) + "\n\n" + skillInstructions(h.cwd) + "\n\n" + customHeader + "\n" + expected + "\n[End Telegram Bridge Session Instructions]");
+  assert.equal(first.text, header + "\n" + BUILTIN_SESSION_INSTRUCTIONS + "\n\n" + memoryInstructions(h.cwd) + "\n\n" + skillInstructions(h.cwd) + "\n\n" + cronInstructions(h.cwd) + "\n\n" + customHeader + "\n" + expected + "\n[End Telegram Bridge Session Instructions]");
   await h.manager.prompt("1", "first"); await idle(h.manager);
   writeFileSync(path, "NEW RULES");
   await h.manager.prompt("1", "second"); await idle(h.manager);

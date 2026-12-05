@@ -8,9 +8,10 @@ import { isSensitivePath } from "./outbound-files.js";
 export interface HistoryOptions {
   defaultCwd: string; allowedRoots: string[]; stateFile: string; historyArchiveEnabled?: boolean; now?: Date;
 }
+export type HistoryKind = "message" | "async" | "partial" | "scheduled";
 export interface HistoryEntry {
   role: "user" | "assistant"; chatKey: string; threadId?: number; sessionId?: string; cwd?: string;
-  kind: "message" | "async" | "partial"; text: string;
+  kind: HistoryKind; text: string;
 }
 export interface HistoryHit {
   ts: string; role: HistoryEntry["role"]; chatKey: string; threadId?: number; sessionId?: string;
@@ -185,7 +186,7 @@ function parseRow(line: string, file: string, number: number): Row | undefined {
     const row = JSON.parse(line) as Partial<Row> | null;
     if (!row || typeof row !== "object" || typeof row.ts !== "string" || !Number.isFinite(Date.parse(row.ts)) ||
       !["user", "assistant"].includes(row.role ?? "") || typeof row.chatKey !== "string" ||
-      !["message", "async", "partial"].includes(row.kind ?? "") || typeof row.text !== "string" || !row.text.trim() ||
+      !["message", "async", "partial", "scheduled"].includes(row.kind ?? "") || typeof row.text !== "string" || !row.text.trim() ||
       (row.sessionId !== undefined && typeof row.sessionId !== "string") ||
       (row.threadId !== undefined && (!Number.isSafeInteger(row.threadId) || row.threadId <= 0))) return;
     return { ...row, text: limitText(redactHistory(row.text), MAX_HISTORY_TEXT_CHARACTERS), file, line: number } as Row;

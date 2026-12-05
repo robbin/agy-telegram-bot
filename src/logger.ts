@@ -2,7 +2,9 @@ import { localizeRedactions, type Locale } from "./i18n.js";
 
 // Closed schema: never accept arbitrary error strings, RPC bodies or stderr.
 export type LogEvent = "unauthorized_blocked" | "outbound_file_blocked" | "topic_not_found" | "bot_instructions_skipped" | "memory_skipped" | "memory_truncated" | "history_write_failed" | "skill_seed_failed" | "backend_reset" | "telegram_error" |
-  "startup_failed" | "started" | "stopped" | "state_invalid" | "stall_detected" | "stall_recovery";
+  "startup_failed" | "started" | "stopped" | "state_invalid" | "stall_detected" | "stall_recovery" |
+  "cron_config_invalid" | "cron_state_invalid" | "cron_run_started" | "cron_run_completed" | "cron_run_silent" |
+  "cron_run_failed" | "cron_run_timeout" | "cron_run_cancelled" | "cron_skipped_busy";
 export function log(event: LogEvent, fields: { pid?: number; count?: number; attempt?: number } = {}): void {
   console.log(JSON.stringify({ time: new Date().toISOString(), event,
     ...(event === "startup_failed" ? { hint: "请检查 .env、Node.js >=24 与 agy >=1.5.15；认证失败请在宿主机终端运行 agy 或 agy acp --login。" } : {}),

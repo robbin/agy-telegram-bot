@@ -19,6 +19,17 @@ import { Recovery, type RecoveryOptions } from "./recovery.js";
 import { AsyncOutputBuffer, type AsyncOutputOptions } from "./async-output.js";
 export type { PendingQuestion } from "./questions.js";
 
+export interface IsolatedTaskOptions {
+  id: string; name: string; prompt: string; cwd: string;
+  mode: "full" | "auto" | "accept-edits" | "default" | "plan";
+  model?: string; effort?: string; timeoutSeconds: number; heartbeat?: boolean;
+  source: "scheduled" | "manual"; now?: Date; signal?: AbortSignal;
+}
+export interface IsolatedTaskResult {
+  status: "ok" | "silent" | "timeout" | "cancelled" | "error"; text: string;
+  sessionId?: string; cwd: string; durationMs: number;
+}
+interface IsolatedRun { autoApprovePermissions: boolean; text: string; abort(status: "cancelled" | "error"): void }
 export interface PendingApproval {
   token: string; request: PermissionRequest; sessionId: string; chatId: string; messageId?: number;
   text: string; status?: CardStatus;
@@ -44,7 +55,7 @@ export interface InboundBatch {
 }
 export interface AvailableCommand { name: string; description?: string }
 const RESERVED_COMMANDS = new Set([
-  "help", "new", "cancel", "cwd", "status", "model", "effort", "mode", "sessions", "resume", "usage", "send", "commands", "topic", "memory", "history", "skills",
+  "help", "new", "cancel", "cwd", "status", "model", "effort", "mode", "sessions", "resume", "usage", "send", "commands", "topic", "memory", "history", "skills", "cron",
 ]);
 interface Runtime {
   state: ChatState; loaded: boolean; options: AcpConfigOption[]; version: number; tracker: TurnTracker;
@@ -62,6 +73,8 @@ function normalizedCwd(path: string | null | undefined): string | undefined {
   try { return canonicalPath(path); } catch { return path; } // History may reference inaccessible paths.
 }
 export class SessionManager {
+  private isolated = new Map<string, IsolatedRun>();
+  private isolatedPending = new Set<{ abort(reason: "cancelled" | "error"): void; done: Promise<IsolatedTaskResult> }>();
   private runtimes = new Map<string, Runtime>();
   private queues = new Map<string, Promise<unknown>>();
   private approvals = new Map<string, PendingApproval>();
@@ -113,6 +126,13 @@ export class SessionManager {
         if (this.stopping) return;
         const match = this.findSession(id);
         if (!match) {
+          const run = this.isolated.get(id);
+          if (run) {
+            const content = update.content as { type?: unknown; text?: unknown } | undefined;
+            if (update.sessionUpdate === "agent_message_chunk" && content?.type === "text" && typeof content.text === "string")
+              run.text += content.text;
+            return;
+          }
           // session/new may send metadata before its response (and before we know its id).
           if (this.openingSessions && ["usage_update", "available_commands_update"].includes(update.sessionUpdate) &&
             (this.earlyMetadata.has(id) || this.earlyMetadata.size < 32)) {
@@ -136,6 +156,8 @@ export class SessionManager {
       client.onElicitationRequest(req => this.question(req)),
       client.onDisconnect(reason => {
         log("backend_reset"); this.earlyMetadata.clear();
+        for (const run of this.isolated.values()) run.abort("error");
+        for (const run of this.isolatedPending) run.abort("error");
         for (const [chatKey, r] of this.runtimes) {
           if (!this.stopping) this.asyncOutput.flush(chatKey);
           this.asyncOutput.resetSession(chatKey);
@@ -670,6 +692,13 @@ export class SessionManager {
   }
   private permission(req: PermissionRequest): void {
     const match = this.findSession(req.sessionId);
+    const isolated = !match ? this.isolated.get(req.sessionId) : undefined;
+    if (isolated) {
+      const option = isolated.autoApprovePermissions
+        ? req.options.find(o => o.kind === "allow_once") ?? req.options.find(o => o.kind === "allow_always") : undefined;
+      void this.client.respondPermission(req.rpcId, option ? { outcome: "selected", optionId: option.optionId } : { outcome: "cancelled" }).catch(() => {});
+      return;
+    }
     if (!match || !match[1].tracker.activeTurn || match[1].tracker.activeTurn.canceling || !req.options.length) {
       void this.client.respondPermission(req.rpcId, { outcome: "cancelled" }).catch(() => {}); return;
     }
@@ -708,9 +737,81 @@ export class SessionManager {
       this.emit({ kind: "approval-end", chatKey, approval });
     }
   }
+  runIsolatedTask(options: IsolatedTaskOptions): Promise<IsolatedTaskResult> {
+    const started = Date.now();
+    let status: IsolatedTaskResult["status"] = "ok", sessionId: string | undefined, cwd = options.cwd;
+    let aborted = false, timer: ReturnType<typeof setTimeout> | undefined;
+    let interrupt!: () => void;
+    const interrupted = new Promise<void>(resolve => { interrupt = resolve; });
+    const run: IsolatedRun = { autoApprovePermissions: options.mode === "full", text: "", abort: reason => abort(reason) };
+    const abort = (reason: "timeout" | "cancelled" | "error") => {
+      if (aborted) return;
+      aborted = true; status = reason; run.autoApprovePermissions = false; interrupt();
+    };
+    const externalAbort = () => abort("cancelled");
+    const bounded = async (action: () => Promise<unknown>) => {
+      let timeout: ReturnType<typeof setTimeout> | undefined;
+      try { await Promise.race([Promise.resolve().then(action).catch(() => {}), new Promise<void>(resolve => {
+        timeout = setTimeout(resolve, this.config.cancelTimeoutMs); timeout.unref();
+      })]); }
+      finally { clearTimeout(timeout); }
+    };
+    const check = () => { if (aborted || this.stopping) { if (!aborted) abort("cancelled"); throw new Error("isolated_aborted"); } };
+    const work = async () => {
+      try {
+        check(); cwd = this.cwd(options.cwd);
+        await this.client.ensureConnected(); check();
+        if (this.cwd(cwd) !== cwd) throw new Error("isolated_cwd_changed");
+        const session = await this.client.newSession(cwd);
+        sessionId = session.sessionId;
+        this.earlyMetadata.delete(sessionId); // Isolated metadata is never adopted by a chat.
+        if (aborted || this.stopping) { await bounded(() => this.client.closeSession(session.sessionId)); check(); }
+        this.isolated.set(sessionId, run);
+        let configOptions = session.configOptions;
+        for (const [id, value] of [["model", options.model], ["thought_level", options.effort], ["mode", options.mode === "full" ? "auto" : options.mode]]) {
+          check();
+          const option = configOptions.find(o => o.id === id);
+          if (value && option?.options.some(o => o.value === value)) {
+            configOptions = await this.client.setConfigOption(sessionId, id!, value); check();
+          }
+        }
+        const instructions = buildSessionInstructions({ ...this.memoryOptions(), sessionCwd: cwd }).text;
+        const context = "[Scheduled Task Context]\n" + JSON.stringify({ id: options.id, name: options.name, source: options.source,
+          time: (options.now ?? new Date()).toISOString() }) + "\nThis is an unattended isolated task. No user is available for interactive questions. Do not wait for input." +
+          (options.heartbeat ? " If there is no anomaly or change requiring attention, reply with ONLY [[NO_NOTIFY]] and no file directives." : "");
+        check();
+        if (this.cwd(cwd) !== cwd) throw new Error("isolated_cwd_changed");
+        const result = await this.client.prompt(sessionId, instructions + "\n\n" + context + "\n\n" + options.prompt).promise;
+        if (result.stopReason === "cancelled") abort("cancelled");
+      } catch { if (!aborted) status = "error"; } // Also contain late failures after interruption wins the race.
+    };
+    options.signal?.addEventListener("abort", externalAbort, { once: true });
+    if (options.signal?.aborted || this.stopping) abort("cancelled");
+    timer = setTimeout(() => abort("timeout"), options.timeoutSeconds * 1000); timer.unref();
+    const done = (async (): Promise<IsolatedTaskResult> => {
+      try { await Promise.race([work(), interrupted]); }
+      catch { if (!aborted) status = "error"; }
+      finally {
+        clearTimeout(timer); options.signal?.removeEventListener("abort", externalAbort);
+        if (sessionId) {
+          this.isolated.delete(sessionId);
+          if (aborted) await bounded(() => this.client.cancel(sessionId!));
+          await bounded(() => this.client.closeSession(sessionId!));
+        }
+      }
+      const extracted = extractOutboundFiles(run.text);
+      if (options.heartbeat && status === "ok" && !extracted.requests.length && !extracted.truncated && /^\[\[NO_NOTIFY\]\]$/i.test(extracted.text.trim())) status = "silent";
+      return { status, text: run.text, sessionId, cwd, durationMs: Date.now() - started };
+    })();
+    const pending = { abort, done }; this.isolatedPending.add(pending);
+    void done.finally(() => this.isolatedPending.delete(pending)).catch(() => {});
+    return done;
+  }
   async dispose(): Promise<void> {
     this.stopping = true; this.asyncOutput.dispose(); this.recovery.dispose(); this.watch.dispose();
     for (const r of this.runtimes.values()) for (const done of [...r.commandsWaiters]) done();
+    for (const run of this.isolatedPending) run.abort("cancelled");
+    await Promise.allSettled([...this.isolatedPending].map(run => run.done));
     await this.client.dispose();
     for (const unsubscribe of this.unsubscribes) unsubscribe();
   }
