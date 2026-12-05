@@ -1,4 +1,5 @@
 import * as fs from "node:fs";
+import { randomBytes } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, resolve } from "node:path";
@@ -61,8 +62,63 @@ export type Runner = (binary: string, args: string[], env: NodeJS.ProcessEnv) =>
 export interface Dependencies {
   platform: string; home: string; repoRoot: string; cwd: string; execPath: string; uid: number;
   env: NodeJS.ProcessEnv;
-  fs: Pick<typeof fs, "existsSync" | "readFileSync" | "statSync" | "realpathSync" | "mkdirSync" | "writeFileSync" | "chmodSync" | "rmSync" | "lstatSync">;
+  fs: Pick<typeof fs, "existsSync" | "readFileSync" | "statSync" | "realpathSync" | "mkdirSync" | "writeFileSync" | "chmodSync" | "rmSync" | "lstatSync" | "openSync" | "closeSync" | "fstatSync" | "fsyncSync" | "fchmodSync" | "renameSync" | "unlinkSync">;
   run: Runner;
+}
+// Create/check one component at a time; never traverse a symlink parent, even during mkdir.
+function serviceDirectories(io: Dependencies["fs"], directory: string) {
+  const paths: string[] = [];
+  for (let p = resolve(directory);; p = dirname(p)) { paths.unshift(p); if (dirname(p) === p) break; }
+  const dirs: Array<{ path: string; stat: fs.Stats }> = [];
+  const verify = () => {
+    for (const d of dirs) {
+      const now = io.lstatSync(d.path);
+      if (!now.isDirectory() || now.isSymbolicLink() || now.dev !== d.stat.dev || now.ino !== d.stat.ino)
+        fail("Service configuration directory changed.");
+    }
+  };
+  for (const path of paths) {
+    verify();
+    try { io.mkdirSync(path); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+    const stat = io.lstatSync(path);
+    if (!stat.isDirectory() || stat.isSymbolicLink()) fail("Refusing a symlink service directory.");
+    dirs.push({ path, stat });
+  }
+  verify();
+  return { dirs, verify };
+}
+function atomicServiceWrite(io: Dependencies["fs"], target: string, content: string): void {
+  const { dirs, verify } = serviceDirectories(io, dirname(target));
+  const checkTarget = () => {
+    verify();
+    try {
+      const s = io.lstatSync(target);
+      if (!s.isFile() || s.isSymbolicLink() || s.nlink !== 1) fail("Refusing an unsafe service configuration.");
+    } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+  };
+  const temp = target + ".tmp." + randomBytes(8).toString("hex");
+  let fd: number | undefined, dir: number | undefined, created = false;
+  try {
+    checkTarget();
+    dir = io.openSync(dirname(target), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+    const parent = io.fstatSync(dir), expected = dirs.at(-1)!.stat;
+    if (parent.dev !== expected.dev || parent.ino !== expected.ino) fail("Service configuration directory changed.");
+    fd = io.openSync(temp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW, 0o644);
+    created = true;
+    const checkTemp = () => {
+      verify();
+      const a = io.fstatSync(fd!), b = io.lstatSync(temp);
+      if (!a.isFile() || !b.isFile() || b.isSymbolicLink() || a.nlink !== 1 || b.nlink !== 1 || a.dev !== b.dev || a.ino !== b.ino)
+        fail("Service temporary configuration changed.");
+    };
+    checkTemp(); io.fchmodSync(fd, 0o644); io.writeFileSync(fd, content); io.fsyncSync(fd);
+    checkTemp(); checkTarget();
+    // rename replaces a raced-in symlink/hardlink entry, never truncates its referent.
+    io.renameSync(temp, target); created = false; io.fsyncSync(dir);
+  } finally {
+    for (const descriptor of [fd, dir]) if (descriptor !== undefined) { try { io.closeSync(descriptor); } catch { /* Suppress native paths. */ } }
+    if (created) { try { verify(); io.unlinkSync(temp); } catch { /* Never clean through changed parents. */ } }
+  }
 }
 const execute: Runner = (binary, args, env) => {
   try {
@@ -190,7 +246,7 @@ export function parseDotEnv(text: string): NodeJS.ProcessEnv {
 }
 const logEvents = new Set(["unauthorized_blocked", "outbound_file_blocked", "topic_not_found", "bot_instructions_skipped", "memory_skipped", "memory_truncated", "history_write_failed", "skill_seed_failed", "backend_reset", "telegram_error",
   "startup_failed", "started", "stopped", "state_invalid", "stall_detected", "stall_recovery", "cron_config_invalid", "cron_state_invalid", "cron_run_started", "cron_run_completed",
-  "cron_run_silent", "cron_run_failed", "cron_run_timeout", "cron_run_cancelled", "cron_skipped_busy"]);
+  "cron_run_silent", "cron_run_failed", "cron_run_timeout", "cron_run_cancelled", "cron_skipped_busy", "cron_skipped_unapproved"]);
 export function safeLogs(raw: string, lines: number): string {
   return raw.trimEnd().split("\n").slice(-lines).map(line => {
     try {
@@ -326,10 +382,8 @@ export async function runService(args: string[], deps = createDependencies()): P
         // Refuse symlinks rather than overwrite an unrelated file through a service-file alias.
         try { if (deps.fs.lstatSync(target).isSymbolicLink()) fail("Refusing a symlink service configuration."); }
         catch (error) { if (error instanceof OpsError || (error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
-        deps.fs.mkdirSync(dirname(target), { recursive: true });
-        if (mac) deps.fs.mkdirSync(dirname(logFile), { recursive: true });
-        deps.fs.writeFileSync(target, content, { mode: 0o644 });
-        deps.fs.chmodSync(target, 0o644);
+        if (mac) serviceDirectories(deps.fs, dirname(logFile));
+        atomicServiceWrite(deps.fs, target, content);
       }
       if (mac) {
         plan("launchctl", ["bootout", service], true);

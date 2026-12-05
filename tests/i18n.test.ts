@@ -329,7 +329,7 @@ for (const locale of locales) test("question fallbacks, other/text hints and asy
   const card = h.calls.find(c => c.method === "sendMessage" && String(c.payload.text).startsWith(text(locale, "questionFallback")))!;
   assert.ok(card); assert.ok(String(card.payload.text).includes(text(locale, "otherHint")));
   assert.ok(JSON.stringify(card.payload.reply_markup).includes(text(locale, "emptyValue")));
-  await h.manager.answerQuestionText("1", ""); assert.ok(h.calls.some(c => c.payload.text === text(locale, "answerLength")));
+  await h.manager.answerQuestionText("1", ""); await until(() => h.calls.some(c => c.payload.text === text(locale, "answerLength")));
   await h.message("original answer");
   await until(() => h.calls.some(c => c.method === "editMessageText" && c.payload.message_id === q.messageId && String(c.payload.text).includes(text(locale, "textSubmitted"))));
   await elicit(h, { kind: "text" }); await until(() => latestQuestion(h)?.messageId && latestQuestion(h)?.token !== q.token);

@@ -1,7 +1,8 @@
-import { constants, closeSync, fstatSync, lstatSync, openSync, readFileSync, realpathSync } from "node:fs";
+import { constants, closeSync, fstatSync, lstatSync, openSync, realpathSync } from "node:fs";
 import { basename, extname, resolve } from "node:path";
 import { canonicalPath, expandPath, within } from "../config.js";
 import { redact } from "../logger.js";
+import { protectedStatePaths, readFdBounded, FileReadLimitError } from "./file-safety.js";
 
 export const MAX_OUTBOUND_FILE_BYTES = 50 * 1024 * 1024;
 export const MAX_OUTBOUND_PHOTO_BYTES = 10 * 1024 * 1024;
@@ -103,22 +104,24 @@ export function prepareOutboundFile(rawPath: string, options: {
     let canonical: string;
     try { canonical = realpathSync(path); } catch { return fail("notFound"); }
     if (!options.allowedRoots.some(root => within(canonical, canonicalPath(root)))) fail("notAllowed");
-    const state = canonicalPath(options.stateFile);
-    const blocked = (p: string) => p === state || p.startsWith(state + ".") || isSensitivePath(p);
+    const states = protectedStatePaths(options.stateFile);
+    const blocked = (p: string) => states.some(s => p === s || p.startsWith(s + ".")) || isSensitivePath(p);
     // Check both names so a harmless-looking symlink cannot bypass a sensitive target (or vice versa).
     if (blocked(canonical) || blocked(path)) fail("blocked");
     const before = lstatSync(canonical);
     if (!before.isFile()) fail("notFile");
+    if (before.nlink !== 1) fail("notAllowed");
     // NONBLOCK also prevents a raced-in FIFO from hanging the bridge before fstat.
     fd = openSync(canonical, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const stat = fstatSync(fd);
     if (!stat.isFile()) fail("notFile");
+    if (stat.nlink !== 1) fail("notAllowed");
     if (stat.size === 0) fail("empty");
     if (stat.size > MAX_OUTBOUND_FILE_BYTES) fail("tooLarge");
     if (stat.dev !== before.dev || stat.ino !== before.ino || realpathSync(canonical) !== canonical) fail("notAllowed");
     const after = lstatSync(canonical);
-    if (after.dev !== stat.dev || after.ino !== stat.ino) fail("notAllowed");
-    const data = readFileSync(fd);
+    if (after.nlink !== 1 || after.dev !== stat.dev || after.ino !== stat.ino) fail("notAllowed");
+    const data = readFdBounded(fd, MAX_OUTBOUND_FILE_BYTES);
     if (!data.byteLength) fail("empty");
     if (data.byteLength > MAX_OUTBOUND_FILE_BYTES) fail("tooLarge");
     const extension = extname(canonical).toLowerCase();
@@ -128,6 +131,7 @@ export function prepareOutboundFile(rawPath: string, options: {
     return { kind, filename: safeOutboundFilename(canonical), data, ...(caption ? { caption } : {}) };
   } catch (error) {
     if (error instanceof OutboundFileError) throw error;
+    if (error instanceof FileReadLimitError) return fail("tooLarge");
     const code = (error as NodeJS.ErrnoException)?.code;
     return fail(code === "ENOENT" || code === "ENOTDIR" ? "notFound" : "notAllowed");
   } finally {

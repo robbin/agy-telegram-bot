@@ -2,12 +2,13 @@ import { randomBytes } from "node:crypto";
 import { basename } from "node:path";
 import { parentChatKey, parseChatKey } from "../telegram/topics.js";
 import { AcpRpcError, type AcpClient, type AcpConfigOption } from "../acp/client.js";
+import { sessionSchema } from "../acp/types.js";
 import type { ContextUsage, ElicitationRequest, ElicitationResult, PermissionRequest, PromptContentBlock, SessionInfo, SessionUpdate } from "../acp/types.js";
 import { Watch } from "../acp/watch.js";
 import { canonicalPath, validateCwd, type Config } from "../config.js";
 import { redact, log } from "../logger.js";
 import { StateStore, type ChatState } from "./state-store.js";
-import { TurnTracker, turnText, type ActiveTurn, type TurnOutcome } from "./turn-tracker.js";
+import { MAX_TURN_TEXT_CHARS, TurnTracker, turnText, type ActiveTurn, type TurnOutcome } from "./turn-tracker.js";
 import { parseQuestionForm, questionTextTarget, type PendingQuestion } from "./questions.js";
 import { t, UiError, UiErrorCode, documentPrompt, resolveLocale, type Locale, type CardStatus, type NoticeCode } from "../i18n.js";
 import { saveUpload, UPLOAD_FAILED } from "./uploads.js";
@@ -23,13 +24,13 @@ export interface IsolatedTaskOptions {
   id: string; name: string; prompt: string; cwd: string;
   mode: "full" | "auto" | "accept-edits" | "default" | "plan";
   model?: string; effort?: string; timeoutSeconds: number; heartbeat?: boolean;
-  source: "scheduled" | "manual"; now?: Date; signal?: AbortSignal;
+  source: "scheduled" | "manual"; now?: Date; signal?: AbortSignal; maxOutputChars?: number;
 }
 export interface IsolatedTaskResult {
   status: "ok" | "silent" | "timeout" | "cancelled" | "error"; text: string;
   sessionId?: string; cwd: string; durationMs: number;
 }
-interface IsolatedRun { autoApprovePermissions: boolean; text: string; abort(status: "cancelled" | "error"): void }
+interface IsolatedRun { autoApprovePermissions: boolean; text: string; maxOutputChars: number; textTruncated: boolean; abort(status: "cancelled" | "error"): void }
 export interface PendingApproval {
   token: string; request: PermissionRequest; sessionId: string; chatId: string; messageId?: number;
   text: string; status?: CardStatus;
@@ -72,7 +73,30 @@ function normalizedCwd(path: string | null | undefined): string | undefined {
   if (!path) return undefined;
   try { return canonicalPath(path); } catch { return path; } // History may reference inaccessible paths.
 }
+class StaleChatOperation extends Error {}
 export class SessionManager {
+  private chatGenerations = new Map<string, number>();
+  private nextChatGeneration = 0;
+  private generation(chatKey: string): number { return this.chatGenerations.get(chatKey) ?? 0; }
+  private checkGeneration(chatKey: string, gen: number): void {
+    if (this.generation(chatKey) !== gen) throw new StaleChatOperation();
+  }
+  private pruneGenerations(): void {
+    for (const key of this.chatGenerations.keys()) {
+      if (this.chatGenerations.size <= 1024) break;
+      if (!this.queues.has(key) && !this.runtimes.has(key)) this.chatGenerations.delete(key);
+    }
+  }
+  private guarded<T>(chatKey: string, action: (gen: number) => Promise<T>, expired: T): Promise<T> {
+    const gen = this.generation(chatKey);
+    return this.control(chatKey, async () => {
+      try { this.checkGeneration(chatKey, gen); return await action(gen); }
+      catch (error) { if (error instanceof StaleChatOperation || this.generation(chatKey) !== gen) return expired; throw error; }
+    });
+  }
+  private closeLateSession(id: string): void {
+    void this.client.closeSession(id, { timeoutMs: this.config.cancelTimeoutMs, resetOnTimeout: false }).catch(() => {});
+  }
   private isolated = new Map<string, IsolatedRun>();
   private isolatedPending = new Set<{ abort(reason: "cancelled" | "error"): void; done: Promise<IsolatedTaskResult> }>();
   private runtimes = new Map<string, Runtime>();
@@ -129,8 +153,11 @@ export class SessionManager {
           const run = this.isolated.get(id);
           if (run) {
             const content = update.content as { type?: unknown; text?: unknown } | undefined;
-            if (update.sessionUpdate === "agent_message_chunk" && content?.type === "text" && typeof content.text === "string")
-              run.text += content.text;
+            if (update.sessionUpdate === "agent_message_chunk" && content?.type === "text" && typeof content.text === "string") {
+              const remaining = Math.max(0, run.maxOutputChars - run.text.length);
+              run.text += content.text.slice(0, remaining);
+              if (content.text.length > remaining) run.textTruncated = true;
+            }
             return;
           }
           // session/new may send metadata before its response (and before we know its id).
@@ -228,11 +255,11 @@ export class SessionManager {
     return [...this.runtimes].find(([, r]) => r.loaded && r.state.activeSessionId === id);
   }
   private busy(r: Runtime): boolean {
-    return !!(r.tracker.activeTurn?.activeTools.size || r.tracker.activeTurn?.pendingApprovals.size || r.tracker.activeTurn?.pendingQuestions.size);
+    return !!(r.tracker.activeTurn?.activeToolsOverflow || r.tracker.activeTurn?.activeTools.size || r.tracker.activeTurn?.pendingApprovals.size || r.tracker.activeTurn?.pendingQuestions.size);
   }
   private recoveryRuntime(chatKey: string, id: string): Runtime | undefined {
     const r = this.runtimes.get(chatKey);
-    if (this.stopping || this.queues.has(chatKey) || !r?.loaded || r.state.activeSessionId !== id || this.busy(r) ||
+    if (this.stopping || this.queues.has(chatKey) || !r?.loaded || r.state.activeSessionId !== id || this.busy(r) || this.asyncOutput.hasActiveTools(chatKey, id) ||
       [...this.approvals.values()].some(a => a.chatId === chatKey) || [...this.questions.values()].some(q => q.chatId === chatKey)) return;
     return r;
   }
@@ -284,7 +311,10 @@ export class SessionManager {
       return action();
     });
     this.queues.set(chatKey, job);
-    void job.finally(() => { if (this.queues.get(chatKey) === job) this.queues.delete(chatKey); }).catch(() => {});
+    void job.finally(() => {
+      if (this.queues.get(chatKey) === job) this.queues.delete(chatKey);
+      this.pruneGenerations();
+    }).catch(() => {});
     return job;
   }
   private save(chatKey: string, r: Runtime): void {
@@ -309,16 +339,19 @@ export class SessionManager {
       availableCommands: new Set([...r.availableCommands.values()].map(command => command.name)),
       availableCommandList: [...r.availableCommands.values()].map(command => ({ ...command })) };
   }
-  ensureSession(chatKey: string): Promise<void> { return this.control(chatKey, () => this.ensure(this.runtime(chatKey), chatKey)); }
-  private async ensure(r: Runtime, chatKey: string): Promise<void> {
-    await this.client.ensureConnected();
+  ensureSession(chatKey: string): Promise<void> { return this.guarded(chatKey, gen => this.ensure(this.runtime(chatKey), chatKey, gen), undefined); }
+  private async ensure(r: Runtime, chatKey: string, gen: number): Promise<void> {
+    this.checkGeneration(chatKey, gen);
+    await this.client.ensureConnected(); this.checkGeneration(chatKey, gen);
     if (r.state.activeSessionId && this.isSessionInUse(chatKey, r.state.activeSessionId))
       throw new UiError(UiErrorCode.SessionInUse);
     if (r.loaded) return;
     const cwd = this.cwd(r.state.activeSessionCwd ?? r.state.defaultCwd);
-    await this.openSession(chatKey, r, cwd, r.state.activeSessionId);
+    await this.openSession(chatKey, r, cwd, gen, r.state.activeSessionId);
+    this.checkGeneration(chatKey, gen);
   }
-  private async openSession(chatKey: string, r: Runtime, cwd: string, sessionId?: string): Promise<void> {
+  private async openSession(chatKey: string, r: Runtime, cwd: string, gen: number, sessionId?: string): Promise<void> {
+    this.checkGeneration(chatKey, gen);
     // Reserve synchronously before the RPC await: different chat queues may resume concurrently.
     if (sessionId) {
       if (this.isSessionInUse(chatKey, sessionId)) throw new UiError(UiErrorCode.SessionInUse);
@@ -329,52 +362,61 @@ export class SessionManager {
     this.clearMetadata(r); this.openingSessions++;
     try {
       const session = sessionId ? await this.client.resumeSession(sessionId, cwd) : await this.client.newSession(cwd);
-      await this.adopt(chatKey, r, session, cwd, !sessionId);
+      try {
+        this.checkGeneration(chatKey, gen);
+        await this.adopt(chatKey, r, session, cwd, !sessionId, gen);
+        this.checkGeneration(chatKey, gen);
+      } catch (error) {
+        if (this.generation(chatKey) !== gen) this.closeLateSession(session.sessionId);
+        throw error;
+      }
     } finally {
       if (sessionId) this.resumingSessions.delete(sessionId);
       this.openingSessions--; if (!this.openingSessions) this.earlyMetadata.clear();
     }
   }
-  private async adopt(chatKey: string, r: Runtime, session: { sessionId: string; configOptions: AcpConfigOption[] }, cwd: string, isNew: boolean): Promise<void> {
+  private async adopt(chatKey: string, r: Runtime, session: { sessionId: string; configOptions: AcpConfigOption[] }, cwd: string, isNew: boolean, gen: number): Promise<void> {
+    this.checkGeneration(chatKey, gen);
     r.state.activeSessionId = session.sessionId; r.state.activeSessionCwd = cwd;
     if (isNew && this.sessionInstructionsEnabled) r.state.sessionInstructionsPending = true;
     r.options = session.configOptions; r.version++;
     // Keep history replay gated until the entire open operation (including preferences) completes.
     // Other loaded chats remain eligible while openingSessions is nonzero.
     try {
-      await this.replay(r);
+      await this.replay(r, chatKey, gen); this.checkGeneration(chatKey, gen);
       for (const update of this.earlyMetadata.get(session.sessionId)?.values() ?? []) this.metadata(r, update);
       this.earlyMetadata.delete(session.sessionId);
       this.save(chatKey, r); r.loaded = true;
     }
     catch (error) { r.loaded = false; throw error; }
   }
-  private async replay(r: Runtime): Promise<void> {
+  private async replay(r: Runtime, chatKey: string, gen: number): Promise<void> {
     for (const [id, value] of [["model", r.state.preferredModel], ["thought_level", r.state.preferredEffort], ["mode", r.state.preferredMode]]) {
       const option = r.options.find(o => o.id === id);
       if (value && option && option.currentValue !== value && option.options.some(o => o.value === value)) {
-        r.options = await this.client.setConfigOption(r.state.activeSessionId!, id!, value); r.version++;
+        const options = await this.client.setConfigOption(r.state.activeSessionId!, id!, value);
+        this.checkGeneration(chatKey, gen); r.options = options; r.version++;
       }
     }
   }
   async prompt(chatKey: string, content: string | PromptContentBlock[]): Promise<void> {
     this.userInput(chatKey);
     // Queue only session acquisition + synchronous registration, never the prompt response.
-    return this.control(chatKey, async () => {
+    return this.guarded(chatKey, async gen => {
       const r = this.runtime(chatKey);
-      await this.ensure(r, chatKey);
+      await this.ensure(r, chatKey, gen); this.checkGeneration(chatKey, gen);
       this.startPrompt(chatKey, r, content);
-    });
+    }, undefined);
   }
   promptMemory(chatKey: string, expectedSessionId: string, prompt: string): Promise<"started" | "busy" | "expired"> {
-    return this.control(chatKey, async () => {
+    return this.guarded(chatKey, async gen => {
       const r = this.runtimes.get(chatKey);
       if (!r?.loaded || r.state.activeSessionId !== expectedSessionId) return "expired";
       if (r.tracker.activeTurn) return "busy";
       this.userInput(chatKey);
       this.startPrompt(chatKey, r, prompt);
       return "started";
-    });
+    }, "expired");
   }
   private startPrompt(chatKey: string, r: Runtime, content: string | PromptContentBlock[], options?: { injectInstructions?: boolean; archive?: boolean; archiveText?: string }): ActiveTurn {
     if (r.tracker.activeTurn?.canceling) throw new UiError(UiErrorCode.Canceling);
@@ -425,14 +467,15 @@ export class SessionManager {
     const name = /^\/([A-Za-z][A-Za-z0-9_-]*)(?:\s|$)/.exec(text)?.[1];
     if (!name || RESERVED_COMMANDS.has(name.toLowerCase())) return Promise.resolve(false);
     this.userInput(chatKey);
-    return this.control(chatKey, async () => {
-      const r = this.runtime(chatKey); await this.ensure(r, chatKey);
+    return this.guarded(chatKey, async gen => {
+      const r = this.runtime(chatKey); await this.ensure(r, chatKey, gen); this.checkGeneration(chatKey, gen);
       const lowered = name.toLowerCase();
       if (lowered !== "compact" && !r.commandsReady) await this.waitForCommands(r);
+      this.checkGeneration(chatKey, gen);
       const canonical = r.availableCommands.get(lowered)?.name ?? (lowered === "compact" ? "compact" : undefined);
       if (!canonical) return false;
       this.startPrompt(chatKey, r, "/" + canonical + text.slice(name.length + 1), { injectInstructions: false, archive: false }); return true;
-    });
+    }, false);
   }
   outboundBaseCwd(chatKey: string): string {
     const r = this.runtime(chatKey);
@@ -445,9 +488,9 @@ export class SessionManager {
   }
   document(chatKey: string, data: Buffer, name: string, mimeType: string, caption?: string): Promise<void> {
     this.userInput(chatKey);
-    return this.control(chatKey, async () => {
+    return this.guarded(chatKey, async gen => {
       if (data.byteLength > 10 * 1024 * 1024) throw new UiError(UPLOAD_FAILED);
-      const r = this.runtime(chatKey); await this.ensure(r, chatKey);
+      const r = this.runtime(chatKey); await this.ensure(r, chatKey, gen); this.checkGeneration(chatKey, gen);
       if (r.tracker.activeTurn?.canceling) throw new UiError(UiErrorCode.Canceling);
       // Keep session acquisition, file placement and prompt registration in the same control transaction.
       const path = saveUpload(this.cwd(r.state.activeSessionCwd!), name, data);
@@ -455,16 +498,16 @@ export class SessionManager {
       this.startPrompt(chatKey, r, documentPrompt(this.locale(chatKey), path, mime, data.byteLength, caption), {
         archiveText: `[file: ${basename(name.replace(/\\/g, "/"))}]` + (caption ? "\n" + caption : ""),
       });
-    });
+    }, undefined);
   }
   submitBatch(chatKey: string, batch: InboundBatch): Promise<void> {
     this.userInput(chatKey);
-    return this.control(chatKey, async () => {
+    return this.guarded(chatKey, async gen => {
       if ([...batch.images, ...batch.documents].some(file => file.data.byteLength > 10 * 1024 * 1024) ||
         batch.images.reduce((bytes, image) => bytes + image.data.byteLength, 0) > 10 * 1024 * 1024)
         throw new UiError(UPLOAD_FAILED);
       if (!batch.images.length && !batch.documents.length && !batch.text) return;
-      const r = this.runtime(chatKey); await this.ensure(r, chatKey);
+      const r = this.runtime(chatKey); await this.ensure(r, chatKey, gen); this.checkGeneration(chatKey, gen);
       if (r.tracker.activeTurn?.canceling) throw new UiError(UiErrorCode.Canceling);
       const locale = this.locale(chatKey), parts = batch.text ? [batch.text] : [];
       for (const doc of batch.documents) {
@@ -481,7 +524,7 @@ export class SessionManager {
         batch.images.length ? batch.images.length === 1 ? "[image]" : `[${batch.images.length} images]` : "",
         ...batch.documents.map(doc => `[file: ${basename(doc.name.replace(/\\/g, "/"))}]`),
       ].filter(Boolean).join("\n") });
-    });
+    }, undefined);
   }
   cancel(chatKey: string): Promise<boolean> {
     this.userInput(chatKey);
@@ -500,17 +543,19 @@ export class SessionManager {
   }
   newSession(chatKey: string, path?: string, force = false): Promise<void> {
     this.userInput(chatKey);
-    return this.control(chatKey, async () => {
+    return this.guarded(chatKey, async gen => {
       const r = this.runtime(chatKey);
       if (r.tracker.activeTurn && !force) throw new UiError(UiErrorCode.TaskRunning);
       const cwd = this.cwd(path ?? r.state.defaultCwd);
       if (r.tracker.activeTurn) await this.cancelRuntime(chatKey, r);
-      await this.client.ensureConnected();
-      await this.closeCurrent(chatKey, r);
-      await this.openSession(chatKey, r, cwd);
-    });
+      this.checkGeneration(chatKey, gen);
+      await this.client.ensureConnected(); this.checkGeneration(chatKey, gen);
+      await this.closeCurrent(chatKey, r, gen); this.checkGeneration(chatKey, gen);
+      await this.openSession(chatKey, r, cwd, gen);
+    }, undefined);
   }
   deleteChat(chatKey: string, force = false): Promise<void> {
+    this.chatGenerations.set(chatKey, ++this.nextChatGeneration);
     this.userInput(chatKey);
     return this.control(chatKey, async () => {
       const r = this.runtimes.get(chatKey);
@@ -525,7 +570,7 @@ export class SessionManager {
         this.invalidateQuestions(chatKey, { code: "closed" });
         this.clearMetadata(r);
         if (activeSessionId && wasLoaded) {
-          try { await this.client.closeSession(activeSessionId); } catch { /* idempotent */ }
+          try { await this.client.closeSession(activeSessionId, { timeoutMs: this.config.cancelTimeoutMs, resetOnTimeout: false }); } catch { /* idempotent */ }
         }
         this.runtimes.delete(chatKey);
       } else this.asyncOutput.resetSession(chatKey);
@@ -533,7 +578,8 @@ export class SessionManager {
       this.emit({ kind: "chat-deleted", chatKey });
     });
   }
-  private async closeCurrent(chatKey: string, r: Runtime): Promise<void> {
+  private async closeCurrent(chatKey: string, r: Runtime, gen: number): Promise<void> {
+    this.checkGeneration(chatKey, gen);
     this.asyncOutput.flush(chatKey);
     this.asyncOutput.resetSession(chatKey);
     const wasLoaded = r.loaded;
@@ -544,6 +590,7 @@ export class SessionManager {
     if (r.state.activeSessionId && wasLoaded) {
       try { await this.client.closeSession(r.state.activeSessionId); } catch { /* already closed is idempotent */ }
     }
+    this.checkGeneration(chatKey, gen);
     r.loaded = false; r.options = []; r.version++;
     delete r.state.activeSessionId; delete r.state.activeSessionCwd; delete r.state.sessionInstructionsPending;
     this.save(chatKey, r);
@@ -556,16 +603,17 @@ export class SessionManager {
   }
   resumeSession(chatKey: string, session: SessionInfo): Promise<void> {
     this.userInput(chatKey);
-    return this.control(chatKey, async () => {
+    return this.guarded(chatKey, async gen => {
       const r = this.runtime(chatKey);
       if (r.tracker.activeTurn) throw new UiError(UiErrorCode.ResumeWhileRunning);
       // A session must not be simultaneously owned by two chats.
       if (this.isSessionInUse(chatKey, session.sessionId))
         throw new UiError(UiErrorCode.SessionInUse);
       const cwd = this.cwd(session.cwd ?? r.state.defaultCwd);
-      await this.client.ensureConnected(); await this.closeCurrent(chatKey, r);
-      await this.openSession(chatKey, r, cwd, session.sessionId);
-    });
+      await this.client.ensureConnected(); this.checkGeneration(chatKey, gen);
+      await this.closeCurrent(chatKey, r, gen); this.checkGeneration(chatKey, gen);
+      await this.openSession(chatKey, r, cwd, gen, session.sessionId);
+    }, undefined);
   }
   listSessions(chatKey: string, all = false): Promise<SessionInfo[]> {
     return this.control(chatKey, async () => {
@@ -592,16 +640,17 @@ export class SessionManager {
   }
   setConfig(chatKey: string, id: string, value: string): Promise<void> {
     this.userInput(chatKey);
-    return this.control(chatKey, async () => {
-      const r = this.runtime(chatKey); await this.ensure(r, chatKey);
+    return this.guarded(chatKey, async gen => {
+      const r = this.runtime(chatKey); await this.ensure(r, chatKey, gen); this.checkGeneration(chatKey, gen);
       const option = r.options.find(o => o.id === id);
       if (!option || !option.options.some(o => o.value === value)) throw new UiError(UiErrorCode.UnsupportedOption);
-      r.options = await this.client.setConfigOption(r.state.activeSessionId!, id, value); r.version++;
+      const options = await this.client.setConfigOption(r.state.activeSessionId!, id, value);
+      this.checkGeneration(chatKey, gen); r.options = options; r.version++;
       if (id === "model") r.state.preferredModel = value;
       else if (id === "thought_level") r.state.preferredEffort = value;
       else if (id === "mode") r.state.preferredMode = value;
       this.save(chatKey, r);
-    });
+    }, undefined);
   }
   setCwd(chatKey: string, path: string): Promise<void> {
     this.userInput(chatKey);
@@ -738,23 +787,35 @@ export class SessionManager {
     }
   }
   runIsolatedTask(options: IsolatedTaskOptions): Promise<IsolatedTaskResult> {
+    if (options.maxOutputChars !== undefined && (!Number.isSafeInteger(options.maxOutputChars) || options.maxOutputChars < 0))
+      throw new Error("invalid_output_limit");
     const started = Date.now();
     let status: IsolatedTaskResult["status"] = "ok", sessionId: string | undefined, cwd = options.cwd;
     let aborted = false, timer: ReturnType<typeof setTimeout> | undefined;
     let interrupt!: () => void;
     const interrupted = new Promise<void>(resolve => { interrupt = resolve; });
-    const run: IsolatedRun = { autoApprovePermissions: options.mode === "full", text: "", abort: reason => abort(reason) };
+    const rpcController = new AbortController();
+    const rpcOptions = { signal: rpcController.signal, resetOnTimeout: false };
+    const run: IsolatedRun = { autoApprovePermissions: options.mode === "full", text: "",
+      maxOutputChars: options.maxOutputChars ?? MAX_TURN_TEXT_CHARS, textTruncated: false, abort: reason => abort(reason) };
     const abort = (reason: "timeout" | "cancelled" | "error") => {
       if (aborted) return;
-      aborted = true; status = reason; run.autoApprovePermissions = false; interrupt();
+      aborted = true; status = reason; run.autoApprovePermissions = false; rpcController.abort(); interrupt();
     };
     const externalAbort = () => abort("cancelled");
-    const bounded = async (action: () => Promise<unknown>) => {
+    const bounded = async (action: () => Promise<unknown>, onTimeout?: () => void) => {
       let timeout: ReturnType<typeof setTimeout> | undefined;
       try { await Promise.race([Promise.resolve().then(action).catch(() => {}), new Promise<void>(resolve => {
-        timeout = setTimeout(resolve, this.config.cancelTimeoutMs); timeout.unref();
+        timeout = setTimeout(() => { onTimeout?.(); resolve(); }, this.config.cancelTimeoutMs); timeout.unref();
       })]); }
       finally { clearTimeout(timeout); }
+    };
+    const close = async (id: string) => {
+      const closeController = new AbortController();
+      try {
+        await bounded(() => this.client.closeSession(id, { timeoutMs: this.config.cancelTimeoutMs,
+          resetOnTimeout: false, signal: closeController.signal }), () => closeController.abort());
+      } finally { closeController.abort(); }
     };
     const check = () => { if (aborted || this.stopping) { if (!aborted) abort("cancelled"); throw new Error("isolated_aborted"); } };
     const work = async () => {
@@ -762,17 +823,24 @@ export class SessionManager {
         check(); cwd = this.cwd(options.cwd);
         await this.client.ensureConnected(); check();
         if (this.cwd(cwd) !== cwd) throw new Error("isolated_cwd_changed");
-        const session = await this.client.newSession(cwd);
+        const session = await this.client.newSession(cwd, { ...rpcOptions, onLateResult: result => {
+          // Cleanup only needs the id; missing/invalid optional metadata must not leak an orphan.
+          const parsed = sessionSchema.pick({ sessionId: true }).safeParse(result);
+          if (parsed.success) {
+            this.earlyMetadata.delete(parsed.data.sessionId);
+            void close(parsed.data.sessionId);
+          }
+        } });
         sessionId = session.sessionId;
         this.earlyMetadata.delete(sessionId); // Isolated metadata is never adopted by a chat.
-        if (aborted || this.stopping) { await bounded(() => this.client.closeSession(session.sessionId)); check(); }
+        if (aborted || this.stopping) { await close(session.sessionId); check(); }
         this.isolated.set(sessionId, run);
         let configOptions = session.configOptions;
         for (const [id, value] of [["model", options.model], ["thought_level", options.effort], ["mode", options.mode === "full" ? "auto" : options.mode]]) {
           check();
           const option = configOptions.find(o => o.id === id);
           if (value && option?.options.some(o => o.value === value)) {
-            configOptions = await this.client.setConfigOption(sessionId, id!, value); check();
+            configOptions = await this.client.setConfigOption(sessionId, id!, value, rpcOptions); check();
           }
         }
         const instructions = buildSessionInstructions({ ...this.memoryOptions(), sessionCwd: cwd }).text;
@@ -781,7 +849,7 @@ export class SessionManager {
           (options.heartbeat ? " If there is no anomaly or change requiring attention, reply with ONLY [[NO_NOTIFY]] and no file directives." : "");
         check();
         if (this.cwd(cwd) !== cwd) throw new Error("isolated_cwd_changed");
-        const result = await this.client.prompt(sessionId, instructions + "\n\n" + context + "\n\n" + options.prompt).promise;
+        const result = await this.client.prompt(sessionId, instructions + "\n\n" + context + "\n\n" + options.prompt, rpcOptions).promise;
         if (result.stopReason === "cancelled") abort("cancelled");
       } catch { if (!aborted) status = "error"; } // Also contain late failures after interruption wins the race.
     };
@@ -796,12 +864,13 @@ export class SessionManager {
         if (sessionId) {
           this.isolated.delete(sessionId);
           if (aborted) await bounded(() => this.client.cancel(sessionId!));
-          await bounded(() => this.client.closeSession(sessionId!));
+          await close(sessionId);
         }
       }
-      const extracted = extractOutboundFiles(run.text);
-      if (options.heartbeat && status === "ok" && !extracted.requests.length && !extracted.truncated && /^\[\[NO_NOTIFY\]\]$/i.test(extracted.text.trim())) status = "silent";
-      return { status, text: run.text, sessionId, cwd, durationMs: Date.now() - started };
+      const text = run.text + (run.textTruncated ? "\n\n[output truncated]" : "");
+      const extracted = extractOutboundFiles(text);
+      if (!run.textTruncated && options.heartbeat && status === "ok" && !extracted.requests.length && !extracted.truncated && /^\[\[NO_NOTIFY\]\]$/i.test(extracted.text.trim())) status = "silent";
+      return { status, text, sessionId, cwd, durationMs: Date.now() - started };
     })();
     const pending = { abort, done }; this.isolatedPending.add(pending);
     void done.finally(() => this.isolatedPending.delete(pending)).catch(() => {});

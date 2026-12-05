@@ -1,0 +1,27 @@
+import { readSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { canonicalPath } from "../config.js";
+
+// Include lexical aliases, canonical names and both isolated runtime files.
+export function protectedStatePaths(stateFile: string): string[] {
+  const files = [resolve(stateFile), resolve(dirname(stateFile), "cron-state.json")];
+  return [...new Set(files.flatMap(path => [path, canonicalPath(path)]))];
+}
+
+export class FileReadLimitError extends Error {
+  constructor() { super("file_read_limit"); }
+}
+// Never trust fstat.size: a file can grow in place after it was checked.
+export function readFdBounded(fd: number, limit: number): Buffer {
+  if (!Number.isSafeInteger(limit) || limit < 0) throw new FileReadLimitError();
+  const chunks: Buffer[] = [];
+  let length = 0;
+  while (true) {
+    const chunk = Buffer.allocUnsafe(Math.min(64 * 1024, limit + 1 - length));
+    const count = readSync(fd, chunk, 0, chunk.length, null);
+    if (!count) return Buffer.concat(chunks, length);
+    length += count;
+    if (length > limit) throw new FileReadLimitError();
+    chunks.push(chunk.subarray(0, count));
+  }
+}

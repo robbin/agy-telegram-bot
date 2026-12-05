@@ -48,7 +48,13 @@ export async function main(): Promise<void> {
     stopping ??= (async () => {
       telegram.abortPendingOperations();
       const polling = telegram.bot.isRunning() ? telegram.bot.stop() : Promise.resolve();
-      try { await scheduler.stop(); await manager.dispose(); } finally { await polling; await telegram.dispose(); }
+      // Observe polling rejection immediately, then preserve cleanup ordering even on failure.
+      void polling.catch(() => {});
+      try { await scheduler.stop(); }
+      finally {
+        try { await manager.dispose(); }
+        finally { try { await polling; } finally { await telegram.dispose(); } }
+      }
       log("stopped");
     })();
     return stopping;

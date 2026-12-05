@@ -369,15 +369,16 @@ test("BOT.md post-open lstat catches path replacement", t => {
   assert.deepEqual(h.load(), { kind: "skipped" });
 });
 for (const failure of ["read", "oversize", "nul", "none"]) test("fd read and safe close on every exit: " + failure, t => {
-  const h = files(t); writeFileSync(h.path, "safe"); const read = fs.readFileSync, close = fs.closeSync;
+  const h = files(t); writeFileSync(h.path, "safe"); const read = fs.readSync, close = fs.closeSync;
   let descriptor: number | undefined, closed = 0;
-  mockFs(t, "readFileSync", ((fd: number) => {
+  let total = 0;
+  mockFs(t, "readSync", ((fd: number, buffer: Buffer, offset: number, length: number, position: null) => {
     assert.equal(typeof fd, "number"); descriptor = fd;
     if (failure === "read") throw new Error("/private DO_NOT_ECHO");
-    if (failure === "oversize") return Buffer.alloc(MAX_BOT_INSTRUCTIONS_BYTES + 1, 65);
-    if (failure === "nul") return Buffer.from([0]);
-    return read(fd);
-  }) as typeof fs.readFileSync);
+    if (failure === "oversize") { buffer.fill(65); return length; }
+    if (failure === "nul") { buffer[0] = 0; return total++ ? 0 : 1; }
+    return read(fd, buffer, offset, length, position);
+  }) as typeof fs.readSync);
   mockFs(t, "closeSync", ((fd: number) => { closed++; close(fd); }) as typeof fs.closeSync);
   assert.deepEqual(h.load(), failure === "none" ? { kind: "ok", text: "safe" } : { kind: "skipped" });
   assert.equal(closed, 1); assert.throws(() => fs.fstatSync(descriptor!));

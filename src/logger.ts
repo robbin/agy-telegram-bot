@@ -4,7 +4,7 @@ import { localizeRedactions, type Locale } from "./i18n.js";
 export type LogEvent = "unauthorized_blocked" | "outbound_file_blocked" | "topic_not_found" | "bot_instructions_skipped" | "memory_skipped" | "memory_truncated" | "history_write_failed" | "skill_seed_failed" | "backend_reset" | "telegram_error" |
   "startup_failed" | "started" | "stopped" | "state_invalid" | "stall_detected" | "stall_recovery" |
   "cron_config_invalid" | "cron_state_invalid" | "cron_run_started" | "cron_run_completed" | "cron_run_silent" |
-  "cron_run_failed" | "cron_run_timeout" | "cron_run_cancelled" | "cron_skipped_busy";
+  "cron_run_failed" | "cron_run_timeout" | "cron_run_cancelled" | "cron_skipped_busy" | "cron_skipped_unapproved";
 export function log(event: LogEvent, fields: { pid?: number; count?: number; attempt?: number } = {}): void {
   console.log(JSON.stringify({ time: new Date().toISOString(), event,
     ...(event === "startup_failed" ? { hint: "请检查 .env、Node.js >=24 与 agy >=1.5.15；认证失败请在宿主机终端运行 agy 或 agy acp --login。" } : {}),
@@ -17,8 +17,8 @@ export function redact(text: string, locale: Locale = "en"): string {
   return localizeRedactions(text
     .replace(/https?:\/\/[^\s<>"']+/gi, "[URL hidden]")
     .replace(/\b(?:bearer\s+)[\w.\-]+/gi, "[credential hidden]")
-    .replace(/["\']?(?:[\w-]*(?:token|secret|password|api[_-]?key|authorization|credential)[\w-]*)["\']?\s*[:=]\s*(?:"[^"]*"|\'[^\']*\'|[^\s,;}]+)/gi, "[sensitive field hidden]")
-    .replace(/--[\w-]*(?:token|secret|password|api[_-]?key|credential)[\w-]*\s+(?:"[^"]*"|\'[^\']*\'|\S+)/gi, "[sensitive argument hidden]")
+    .replace(/["']?(?:[\w-]*(?:token|secret|password|api[_-]?key|authorization|credential)[\w-]*)["']?\s*[:=]\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}]+)/gi, "[sensitive field hidden]")
+    .replace(/--[\w-]*(?:token|secret|password|api[_-]?key|credential)[\w-]*\s+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\S+)/gi, "[sensitive argument hidden]")
     .replace(/\b\d{6,}:[A-Za-z0-9_-]{20,}\b/g, "[credential hidden]")
     .replace(/\b(?:AIza[\w-]{20,}|sk-[\w-]{12,})\b/g, "[credential hidden]"), locale);
 }

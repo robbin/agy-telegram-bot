@@ -1,4 +1,4 @@
-import { constants, mkdirSync, lstatSync, realpathSync, openSync, writeFileSync, fchmodSync, closeSync, unlinkSync } from "node:fs";
+import { constants, mkdirSync, lstatSync, realpathSync, openSync, writeFileSync, fchmodSync, fstatSync, closeSync, unlinkSync, type Stats } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { randomBytes } from "node:crypto";
 import { within } from "../config.js";
@@ -11,26 +11,53 @@ export function sanitizeFilename(name: string): string {
     .replace(/^[._-]+/, "").slice(0, 100);
   return clean || "document";
 }
+function directories(path: string) {
+  const dirs: Array<{ path: string; canonical: string; stat: Stats }> = [];
+  for (let p = resolve(path);; p = dirname(p)) {
+    const stat = lstatSync(p), canonical = realpathSync(p);
+    if ((!stat.isDirectory() && !stat.isSymbolicLink()) || (!dirs.length && stat.isSymbolicLink())) throw new Error();
+    dirs.push({ path: p, canonical, stat });
+    if (dirname(p) === p) break;
+  }
+  return dirs;
+}
+function verifyDirectories(dirs: ReturnType<typeof directories>): void {
+  for (const d of dirs) {
+    const stat = lstatSync(d.path);
+    if (stat.dev !== d.stat.dev || stat.ino !== d.stat.ino || realpathSync(d.path) !== d.canonical) throw new Error();
+  }
+}
 export function saveUpload(cwd: string, name: string, data: Buffer): string {
-  let fd: number | undefined, created: string | undefined;
+  let fd: number | undefined, created: string | undefined, dirs: ReturnType<typeof directories> | undefined;
   try {
-    const root = realpathSync(cwd), directory = resolve(root, ".telegram-uploads");
+    const cwdDirs = directories(cwd), root = realpathSync(cwd), directory = resolve(root, ".telegram-uploads");
+    verifyDirectories(cwdDirs);
     try { mkdirSync(directory, { mode: 0o700 }); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+    verifyDirectories(cwdDirs);
+    dirs = [...cwdDirs, ...directories(directory)];
     const stat = lstatSync(directory);
     if (!stat.isDirectory() || stat.isSymbolicLink() || realpathSync(directory) !== directory) throw new Error();
     const file = resolve(directory, Date.now() + "-" + randomBytes(4).toString("hex") + "-" + sanitizeFilename(name));
     if (!within(file, directory) || dirname(file) !== directory) throw new Error();
+    verifyDirectories(dirs);
     fd = openSync(file, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
     created = file;
-    fchmodSync(fd, 0o600);
+    const verify = () => {
+      verifyDirectories(dirs!);
+      const opened = fstatSync(fd!), current = lstatSync(file);
+      if (!opened.isFile() || !current.isFile() || current.isSymbolicLink() || opened.nlink !== 1 || current.nlink !== 1 ||
+        opened.dev !== current.dev || opened.ino !== current.ino) throw new Error();
+    };
+    verify(); fchmodSync(fd, 0o600); verify();
     writeFileSync(fd, data);
+    verify();
     closeSync(fd); fd = undefined;
     created = undefined;
     return file;
   } catch {
     if (fd !== undefined) { try { closeSync(fd); } catch {} }
-    if (created) { try { unlinkSync(created); } catch {} }
+    if (created && dirs) { try { verifyDirectories(dirs); unlinkSync(created); } catch { /* Never unlink through changed parents. */ } }
     throw new UiError(UPLOAD_FAILED);
   }
 }

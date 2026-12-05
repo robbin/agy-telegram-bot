@@ -16,11 +16,13 @@ interface PendingOutput {
   currentSegmentText: string;
   completedSegments: string[];
   chars: number;
-  activeTools: Map<string, string>;
   timer?: ReturnType<typeof setTimeout>;
 }
+export const MAX_ASYNC_ACTIVE_TOOLS = 512;
 interface SessionMemory {
   sessionId: string;
+  activeTools: Map<string, string>;
+  toolsOverflowed: boolean;
   seenMessageIds: Set<string>;
   retiredToolIds: Set<string>;
   lastTyping?: number;
@@ -51,7 +53,7 @@ export class AsyncOutputBuffer {
   private memory(chatKey: string, sessionId: string): SessionMemory {
     let memory = this.sessions.get(chatKey);
     if (memory?.sessionId !== sessionId) {
-      memory = { sessionId, seenMessageIds: new Set(), retiredToolIds: new Set() };
+      memory = { sessionId, seenMessageIds: new Set(), retiredToolIds: new Set(), activeTools: new Map(), toolsOverflowed: false };
       this.sessions.set(chatKey, memory);
     }
     return memory;
@@ -62,13 +64,17 @@ export class AsyncOutputBuffer {
     if (["agent_message_chunk", "agent_thought_chunk"].includes(update.sessionUpdate) &&
       typeof update.messageId === "string" && update.messageId.length)
       remember(memory.seenMessageIds, update.messageId, 256);
-    if (["tool_call", "tool_call_update"].includes(update.sessionUpdate) && update.toolCallId && terminal(update.status ?? ""))
+    if (["tool_call", "tool_call_update"].includes(update.sessionUpdate) && update.toolCallId && terminal(update.status ?? "")) {
+      memory.activeTools.delete(update.toolCallId);
       remember(memory.retiredToolIds, update.toolCallId, 512);
+      const pending = this.pending.get(chatKey);
+      if (pending && !this.hasActiveTools(chatKey, sessionId) && this.hasText(pending)) this.settle(chatKey, pending, this.options.textSettleMs);
+    }
   }
   private buffer(chatKey: string, sessionId: string): PendingOutput {
     let pending = this.pending.get(chatKey);
     if (!pending) {
-      pending = { sessionId, currentSegmentText: "", completedSegments: [], chars: 0, activeTools: new Map() };
+      pending = { sessionId, currentSegmentText: "", completedSegments: [], chars: 0 };
       this.pending.set(chatKey, pending);
     }
     return pending;
@@ -101,22 +107,23 @@ export class AsyncOutputBuffer {
         pending = this.buffer(chatKey, sessionId);
         pending.currentSegmentText += text; pending.chars += text.length;
         if (pending.chars > this.options.maxBufferChars) { this.flush(chatKey); return; }
-        if (!pending.activeTools.size) this.settle(chatKey, pending, this.options.textSettleMs);
-      } else if (pending && !pending.activeTools.size) this.settle(chatKey, pending, this.options.thoughtSettleMs);
+        if (!this.hasActiveTools(chatKey, sessionId)) this.settle(chatKey, pending, this.options.textSettleMs);
+      } else if (pending && !this.hasActiveTools(chatKey, sessionId)) this.settle(chatKey, pending, this.options.thoughtSettleMs);
       this.typing(chatKey, memory);
     } else if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
       const id = update.toolCallId;
       if (!id || memory.retiredToolIds.has(id)) return;
-      const status = update.status ?? pending?.activeTools.get(id) ?? "pending";
+      const status = update.status ?? memory.activeTools.get(id) ?? "pending";
       if (terminal(status)) {
-        pending?.activeTools.delete(id); remember(memory.retiredToolIds, id, 512);
-        if (pending && !pending.activeTools.size) {
+        memory.activeTools.delete(id); remember(memory.retiredToolIds, id, 512);
+        if (pending && !this.hasActiveTools(chatKey, sessionId)) {
           if (this.hasText(pending)) this.settle(chatKey, pending, this.options.textSettleMs);
           else this.flush(chatKey);
         }
       } else {
         pending = this.buffer(chatKey, sessionId);
-        pending.activeTools.set(id, status);
+        if (!memory.activeTools.has(id) && memory.activeTools.size >= MAX_ASYNC_ACTIVE_TOOLS) memory.toolsOverflowed = true;
+        else memory.activeTools.set(id, status);
         if (pending.timer) clearTimeout(pending.timer);
         pending.timer = undefined;
         this.typing(chatKey, memory);
@@ -125,8 +132,12 @@ export class AsyncOutputBuffer {
       if (pending.currentSegmentText.trim()) {
         pending.completedSegments.push(pending.currentSegmentText); pending.currentSegmentText = "";
       }
-      if (!pending.activeTools.size && this.hasText(pending)) this.settle(chatKey, pending, this.options.usageSettleMs);
+      if (!this.hasActiveTools(chatKey, sessionId) && this.hasText(pending)) this.settle(chatKey, pending, this.options.usageSettleMs);
     }
+  }
+  hasActiveTools(chatKey: string, sessionId?: string): boolean {
+    const memory = this.sessions.get(chatKey);
+    return !!memory && (sessionId === undefined || memory.sessionId === sessionId) && (memory.toolsOverflowed || memory.activeTools.size > 0);
   }
   flush(chatKey: string): void {
     const pending = this.pending.get(chatKey);

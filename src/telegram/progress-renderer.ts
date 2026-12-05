@@ -1,16 +1,18 @@
 import { log, redact } from "../logger.js";
 import { extractOutboundFiles, type OutboundFileRequest } from "../bridge/outbound-files.js";
 import { turnText, type ActiveTurn, type TurnOutcome } from "../bridge/turn-tracker.js";
-import { sendFormatted, splitText, renderTables, telegramError, telegramRetry } from "./formatter.js";
+import { abortable, sendFormatted, splitText, renderTables, telegramError, telegramRetry } from "./formatter.js";
 import { t, type Locale } from "../i18n.js";
 import { isThreadNotFoundError } from "./topics.js";
 export interface ProgressPort {
-  send(text: string, parseMode?: "HTML"): Promise<number>;
-  edit(messageId: number, text: string, parseMode?: "HTML"): Promise<void>;
-  typing?(): Promise<void>;
-  sendFiles?: (requests: OutboundFileRequest[], truncated: number) => Promise<void>;
+  send(text: string, parseMode?: "HTML", signal?: AbortSignal): Promise<number>;
+  edit(messageId: number, text: string, parseMode?: "HTML", signal?: AbortSignal, bestEffort?: boolean): Promise<void>;
+  typing?(signal?: AbortSignal): Promise<void>;
+  sendFiles?: (requests: OutboundFileRequest[], truncated: number, signal?: AbortSignal) => Promise<void>;
 }
 export class ProgressRenderer {
+  private abort = new AbortController();
+  private signal: AbortSignal;
   private messageId?: number;
   private previous = "";
   private timer?: ReturnType<typeof setInterval>;
@@ -21,7 +23,7 @@ export class ProgressRenderer {
   private ended = false;
   private terminated = false;
   private handleError(error: unknown): void {
-    if (this.terminated) return;
+    if (this.terminated || this.signal.aborted) return;
     if (isThreadNotFoundError(error)) {
       if (!this.terminated) log("topic_not_found");
       this.terminated = true; this.ended = true;
@@ -30,7 +32,8 @@ export class ProgressRenderer {
     } else log("telegram_error");
   }
   constructor(private port: ProgressPort, private turn: ActiveTurn, intervalMs = 1500,
-    private language: Locale | (() => Locale) = "en", typingIntervalMs = 4000, private now: () => number = Date.now) {
+    private language: Locale | (() => Locale) = "en", typingIntervalMs = 4000, private now: () => number = Date.now, shutdownSignal?: AbortSignal) {
+    this.signal = shutdownSignal ? AbortSignal.any([shutdownSignal, this.abort.signal]) : this.abort.signal;
     this.work = this.render(t(this.locale(), "processing"), false)
       .then(() => { this.sendTyping(); })
       .catch(error => this.handleError(error));
@@ -45,7 +48,7 @@ export class ProgressRenderer {
   private sendTyping(): void {
     if (!this.port.typing || this.ended || this.typingInFlight || this.turn.pendingQuestions.size || this.turn.pendingApprovals.size) return;
     this.typingInFlight = true;
-    void this.port.typing().catch(error => { if (isThreadNotFoundError(error)) this.handleError(error); })
+    void abortable(this.port.typing(this.signal), this.signal).catch(error => { if (isThreadNotFoundError(error)) this.handleError(error); })
       .finally(() => { this.typingInFlight = false; });
   }
   update(turn: ActiveTurn): void { this.turn = turn; }
@@ -83,21 +86,21 @@ export class ProgressRenderer {
   private async render(text: string, formatted: boolean): Promise<void> {
     if (this.terminated || (text === this.previous && this.messageId !== undefined)) return;
     const send = async (body: string, mode?: "HTML") => {
-      if (this.messageId === undefined) this.messageId = await this.port.send(body, mode);
+      if (this.messageId === undefined) this.messageId = await abortable(this.port.send(body, mode, this.signal), this.signal);
       else {
-        try { await this.port.edit(this.messageId, body, mode); }
+        try { await abortable(this.port.edit(this.messageId, body, mode, this.signal, !formatted && !this.ended), this.signal); }
         catch (error) {
           const e = telegramError(error);
           if (e.error_code === 400 && /message is not modified/i.test(e.description ?? "")) return;
           if (e.error_code === 400 && /message to edit not found|message can't be edited/i.test(e.description ?? "")) {
-            this.messageId = await this.port.send(body, mode); return;
+            this.messageId = await abortable(this.port.send(body, mode, this.signal), this.signal); return;
           }
           throw error;
         }
       }
     };
-    if (formatted) await sendFormatted(text, send);
-    else await telegramRetry(() => send(text));
+    if (formatted) await sendFormatted(text, send, undefined, this.signal);
+    else await telegramRetry(() => send(text), undefined, this.signal);
     this.previous = text;
   }
   finish(turn: ActiveTurn, outcome: TurnOutcome): Promise<void> {
@@ -119,19 +122,20 @@ export class ProgressRenderer {
         await this.render(t(locale, "progressSummary", { status, seconds: Math.max(0, Math.round((this.now() - turn.startedAt) / 1000)), chunks: chunks.length }), false);
         for (const chunk of chunks) {
           if (this.terminated) return;
-          await sendFormatted(chunk, (body, mode) => this.port.send(body, mode));
+          await sendFormatted(chunk, (body, mode) => this.port.send(body, mode, this.signal), undefined, this.signal);
         }
       }
-      if (!this.terminated && outbound && (outbound.requests.length || outbound.truncated)) await this.port.sendFiles?.(outbound.requests, outbound.truncated);
+      if (!this.terminated && outbound && (outbound.requests.length || outbound.truncated)) await abortable(this.port.sendFiles?.(outbound.requests, outbound.truncated, this.signal) ?? Promise.resolve(), this.signal);
     }).catch(error => this.handleError(error));
     return this.work;
   }
-  async dispose(discard = false): Promise<void> {
-    // Topic deletion must also discard already-queued renders/final output.
-    if (discard) this.terminated = true;
+  async dispose(_discard = false): Promise<void> {
+    // Disposal cancels in-flight ports and discards queued renders/final output.
+    this.terminated = true;
+    this.abort.abort();
     this.ended = true;
     if (this.timer) clearInterval(this.timer);
     if (this.typingTimer) clearInterval(this.typingTimer);
-    await this.work;
+    await abortable(this.work, this.signal).catch(() => {});
   }
 }

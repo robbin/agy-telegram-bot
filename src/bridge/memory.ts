@@ -1,7 +1,8 @@
-import { constants, closeSync, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
+import { constants, closeSync, fstatSync, lstatSync, openSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { canonicalPath, within } from "../config.js";
 import { isSensitivePath } from "./outbound-files.js";
+import { protectedStatePaths, readFdBounded } from "./file-safety.js";
 
 export const MEMORY_FILENAME = "MEMORY.md";
 export const MAX_MEMORY_BYTES = 16 * 1024;
@@ -33,25 +34,23 @@ export function loadLongTermMemory(options: MemoryOptions): LongTermMemory {
       const code = (error as NodeJS.ErrnoException).code;
       return { kind: code === "ENOENT" || code === "ENOTDIR" ? "missing" : "skipped" };
     }
-    if (!before.isFile() || before.isSymbolicLink()) return { kind: "skipped" };
-    const canonical = realpathSync(rawPath), state = canonicalPath(options.stateFile);
-    const blocked = (path: string) => within(path, state) || path.startsWith(state + ".") || isSensitivePath(path);
+    if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1) return { kind: "skipped" };
+    const canonical = realpathSync(rawPath), states = protectedStatePaths(options.stateFile);
+    const blocked = (path: string) => states.some(s => path === s || path.startsWith(s + ".")) || isSensitivePath(path);
     const roots = options.allowedRoots.map(root => canonicalPath(root));
     const lexicalRoots = [...options.allowedRoots.map(root => resolve(root)), ...roots];
     if (!roots.some(root => within(canonical, root)) || !lexicalRoots.some(root => within(rawPath, root)) ||
       blocked(rawPath) || blocked(canonical)) return { kind: "skipped" };
     fd = openSync(canonical, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.size > MAX_MEMORY_FILE_BYTES || !(stat.mode & 0o444) ||
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size > MAX_MEMORY_FILE_BYTES || !(stat.mode & 0o444) ||
       stat.dev !== before.dev || stat.ino !== before.ino || realpathSync(rawPath) !== canonical) return { kind: "skipped" };
     const after = lstatSync(rawPath);
-    if (!after.isFile() || after.dev !== stat.dev || after.ino !== stat.ino) return { kind: "skipped" };
+    if (!after.isFile() || after.nlink !== 1 || after.dev !== stat.dev || after.ino !== stat.ino) return { kind: "skipped" };
     // Bounded read, including concurrent growth: never allocate from an untrusted file size.
-    const data = Buffer.alloc(MAX_MEMORY_FILE_BYTES + 1);
-    let length = 0, count;
-    while (length < data.length && (count = readSync(fd, data, length, data.length - length, null)) > 0) length += count;
-    if (length > MAX_MEMORY_FILE_BYTES || data.subarray(0, length).includes(0)) return { kind: "skipped" };
-    const text = cleanMemoryText(data.subarray(0, length).toString("utf8"));
+    const data = readFdBounded(fd, MAX_MEMORY_FILE_BYTES);
+    if (data.includes(0)) return { kind: "skipped" };
+    const text = cleanMemoryText(data.toString("utf8"));
     if (!text) return { kind: "missing" };
     const bytes = Buffer.byteLength(text), truncated = bytes > MAX_MEMORY_BYTES;
     return { kind: "ok", text: truncated ? truncateMemory(text) : text, bytes, limit: MAX_MEMORY_BYTES,

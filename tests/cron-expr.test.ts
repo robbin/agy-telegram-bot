@@ -41,3 +41,13 @@ test("DST skips nonexistent local minutes and distinguishes instants but dedupes
   assert.equal(slotKeyAt(a, "America/New_York"), slotKeyAt(b, "America/New_York"));
   assert.equal(nextCronRun(parse("30 1 * * *"), a, "America/New_York")?.getTime(), b.getTime());
 });
+
+test("Vixie wildcard flag recognizes every star component in DOM and DOW lists", () => {
+  for (const dom of ["*", "*/1", "*/1,1", "1,*/1"]) {
+    const expr = parse(`0 9 ${dom} * 1`);
+    assert.equal(expr.domWildcard, true);
+    assert.equal(matchesCron(expr, new Date("2025-06-02T09:00Z"), "UTC"), true);
+    assert.equal(matchesCron(expr, new Date("2025-06-03T09:00Z"), "UTC"), false);
+  }
+  for (const dow of ["*", "*/1", "*/2", "*/1,1", "1,*/1"]) assert.equal(parse(`0 9 1 * ${dow}`).dowWildcard, true);
+});

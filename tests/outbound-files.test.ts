@@ -130,13 +130,13 @@ function mockFs<K extends keyof typeof fs>(t: TestContext, key: K, implementatio
   t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
 }
 test("opened descriptor is fstat-checked, read directly and closed on success and read failure", t => {
-  const h = files(t), path = h.put("file.txt"), originalRead = fs.readFileSync, originalClose = fs.closeSync;
+  const h = files(t), path = h.put("file.txt"), originalRead = fs.readSync, originalClose = fs.closeSync;
   let seen: number | undefined, closed = 0, fail = false;
-  mockFs(t, "readFileSync", ((fd: Parameters<typeof fs.readFileSync>[0]) => {
-    assert.equal(typeof fd, "number"); seen = fd as number;
+  mockFs(t, "readSync", ((fd: number, buffer: Buffer, offset: number, length: number, position: null) => {
+    assert.equal(typeof fd, "number"); seen = fd;
     if (fail) throw new Error("/private/path token=DO_NOT_ECHO");
-    return originalRead(fd);
-  }) as typeof fs.readFileSync);
+    return originalRead(fd, buffer, offset, length, position);
+  }) as typeof fs.readSync);
   mockFs(t, "closeSync", ((fd: number) => { if (fd === seen) closed++; originalClose(fd); }) as typeof fs.closeSync);
   assert.equal(h.prepare(path).data.toString(), "file bytes"); assert.equal(closed, 1);
   fail = true; rejectsFile(() => h.prepare(path), "notAllowed"); assert.equal(closed, 2);
@@ -144,7 +144,11 @@ test("opened descriptor is fstat-checked, read directly and closed on success an
 });
 for (const bytes of [0, MAX_OUTBOUND_FILE_BYTES + 1]) test("rechecks actual Buffer size after read: " + bytes, t => {
   const h = files(t); h.put("file");
-  mockFs(t, "readFileSync", (() => Buffer.alloc(bytes)) as unknown as typeof fs.readFileSync);
+  let read = 0;
+  mockFs(t, "readSync", ((_fd: number, buffer: Buffer, offset: number, length: number) => {
+    assert.ok(length <= 64 * 1024);
+    const count = Math.min(length, bytes - read); buffer.fill(65, offset, offset + count); read += count; return count;
+  }) as typeof fs.readSync);
   rejectsFile(() => h.prepare("file"), bytes ? "tooLarge" : "empty");
 });
 for (const replacement of ["symlink", "directory", "fifo", "regular", "parent-symlink"] as const)
@@ -167,11 +171,12 @@ for (const replacement of ["symlink", "directory", "fifo", "regular", "parent-sy
     rejectsFile(() => h.prepare(path), replacement === "directory" || replacement === "fifo" ? "notFile" : "notAllowed");
   });
 test("post-open changes cannot make a descriptor upload a different path's contents", t => {
-  const h = files(t), path = h.put("file.txt"), read = fs.readFileSync;
-  mockFs(t, "readFileSync", ((fd: number) => {
-    unlinkSync(path); symlinkSync(h.put("../private", "DO_NOT_ECHO"), path);
-    return read(fd);
-  }) as typeof fs.readFileSync);
+  const h = files(t), path = h.put("file.txt"), read = fs.readSync;
+  let swapped = false;
+  mockFs(t, "readSync", ((fd: number, buffer: Buffer, offset: number, length: number, position: null) => {
+    if (!swapped) { swapped = true; unlinkSync(path); symlinkSync(h.put("../private", "DO_NOT_ECHO"), path); }
+    return read(fd, buffer, offset, length, position);
+  }) as typeof fs.readSync);
   assert.equal(h.prepare(path).data.toString(), "file bytes");
 });
 
@@ -235,7 +240,10 @@ for (const locale of ["en", "zh"] as const) test("progress hides complete direct
   assert.ok(rendered.every(value => !value.includes("send-file") && !value.includes("/private")));
   await renderer.finish(turn, "completed"); await renderer.finish(turn, "completed");
   assert.equal(rendered.at(-1), text(locale, "outboundCompleted", { count: 1 }));
-  assert.deepEqual(requests, [[[{ rawPath: "/private/file.txt" }], 0]]);
+  assert.deepEqual((requests[0] as unknown[]).slice(0, 2), [[{ rawPath: "/private/file.txt" }], 0]);
+  assert.equal(requests.length, 1);
+  const signal = (requests[0] as unknown[])[2] as AbortSignal;
+  assert.equal(signal.aborted, false); await renderer.dispose(); assert.equal(signal.aborted, true);
 });
 for (const outcome of ["cancelled", "failed"] as const) test("progress never invokes sendFiles for " + outcome, async () => {
   const tracker = new TurnTracker(() => {}, () => {}), turn = tracker.register("s", 1);

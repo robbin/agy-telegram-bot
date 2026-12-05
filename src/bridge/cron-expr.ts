@@ -21,7 +21,7 @@ export function parseCronExpression(expr: string): CronExpression {
   if (parts.length !== 5) throw new Error("invalid_cron");
   return { minute: field(parts[0]!, 0, 59), hour: field(parts[1]!, 0, 23), dom: field(parts[2]!, 1, 31),
     month: field(parts[3]!, 1, 12), dow: field(parts[4]!, 0, 7, true),
-    domWildcard: parts[2] === "*", dowWildcard: parts[4] === "*" };
+    domWildcard: parts[2]!.split(",").some(p => p.startsWith("*")), dowWildcard: parts[4]!.split(",").some(p => p.startsWith("*")) };
 }
 const formatters = new Map<string, Intl.DateTimeFormat>();
 function formatter(timezone?: string): Intl.DateTimeFormat {

@@ -46,7 +46,10 @@ export class InboundBatcher<T extends InboundEntry> {
     if (pending.items.length >= maxItems) return this.flush(chatKey);
     const now = Date.now();
     if (pending.lastTyping === undefined || now - pending.lastTyping >= 4000) {
-      pending.lastTyping = now; this.typing.set(chatKey, now); this.options.onTyping?.(chatKey);
+      for (const [key, time] of this.typing) if (now - time > 60_000) this.typing.delete(key);
+      pending.lastTyping = now; this.typing.delete(chatKey); this.typing.set(chatKey, now);
+      while (this.typing.size > 512) this.typing.delete(this.typing.keys().next().value!);
+      this.options.onTyping?.(chatKey);
     }
     clearTimeout(pending.debounceTimer);
     const delay = item.mediaGroupId || pending.hasAlbum ? Math.max(albumDebounceMs, messageBatchMs) : messageBatchMs;
@@ -78,6 +81,7 @@ export class InboundBatcher<T extends InboundEntry> {
     clearTimeout(pending.debounceTimer); clearTimeout(pending.maxWaitTimer);
     this.pending.delete(chatKey); return true;
   }
+  clearChat(chatKey: string): void { this.drop(chatKey); this.typing.delete(chatKey); }
   hasPending(chatKey: string): boolean { return this.pending.has(chatKey); }
   dispose(): void {
     this.stopped = true;

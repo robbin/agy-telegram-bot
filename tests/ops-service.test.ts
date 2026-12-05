@@ -65,6 +65,72 @@ const renderOptions: RenderOptions = {
   path: ["/opt/node/bin", "/usr/bin", "/usr/bin", "/home/example/fnm_multishells/123/bin", "/tmp/bin", "/home/example/.cache/bin"],
 };
 
+for (const platform of ["darwin", "linux"]) {
+  test(platform + ": install refuses hardlinks without truncation", async t => {
+    const h = fixture(t, platform); fs.mkdirSync(dirname(h.target), { recursive: true });
+    fs.linkSync(h.envFile, h.target);
+    const before = fs.readFileSync(h.envFile), result = await h.call("install");
+    assert.equal(result.exitCode, 1); assert.deepEqual(fs.readFileSync(h.envFile), before);
+    assert.deepEqual(fs.readFileSync(h.target), before); assert.deepEqual(h.serviceCalls(), []);
+  });
+  test(platform + ": install writes/fsyncs exclusive temp then atomically renames and fsyncs parent", async t => {
+    const h = fixture(t, platform); fs.mkdirSync(dirname(h.target), { recursive: true }); fs.writeFileSync(h.target, "old");
+    const old = fs.statSync(h.target), events: string[] = []; let temp = "", tempFd = -1;
+    const open = h.deps.fs.openSync, rename = h.deps.fs.renameSync, sync = h.deps.fs.fsyncSync, write = h.deps.fs.writeFileSync;
+    h.deps.fs.openSync = ((path: fs.PathLike, flags: number, mode?: fs.Mode) => {
+      const fd = open(path, flags, mode);
+      if (String(path).startsWith(h.target + ".tmp.")) {
+        assert.ok(flags & fs.constants.O_EXCL); assert.ok(flags & fs.constants.O_NOFOLLOW); assert.equal(mode, 0o644);
+        temp = String(path); tempFd = fd; events.push("open");
+      }
+      return fd;
+    }) as typeof fs.openSync;
+    h.deps.fs.writeFileSync = ((path: fs.PathOrFileDescriptor, data: string) => {
+      assert.equal(path, tempFd); assert.equal(fs.readFileSync(h.target, "utf8"), "old"); events.push("write"); write(path, data);
+    }) as typeof fs.writeFileSync;
+    h.deps.fs.fsyncSync = fd => { events.push(fd === tempFd ? "file-sync" : "dir-sync"); sync(fd); };
+    h.deps.fs.renameSync = (from, to) => {
+      assert.equal(from, temp); assert.equal(to, h.target); assert.equal(fs.readFileSync(h.target, "utf8"), "old");
+      events.push("rename"); rename(from, to);
+    };
+    assert.equal((await h.call("install")).exitCode, 0);
+    assert.deepEqual(events, ["open", "write", "file-sync", "rename", "dir-sync"]);
+    assert.notEqual(fs.statSync(h.target).ino, old.ino); assert.equal(fs.existsSync(temp), false);
+  });
+  for (const race of ["parent", "temp", "target"]) test(platform + ": install rejects raced " + race + " before rename", async t => {
+    const h = fixture(t, platform); fs.mkdirSync(dirname(h.target), { recursive: true }); fs.writeFileSync(h.target, "old");
+    const sync = h.deps.fs.fsyncSync; let swapped = false, tmp = "";
+    h.deps.fs.openSync = ((path: fs.PathLike, flags: number, mode?: fs.Mode) => {
+      if (String(path).startsWith(h.target + ".tmp.")) tmp = String(path);
+      return fs.openSync(path, flags, mode);
+    }) as typeof fs.openSync;
+    h.deps.fs.fsyncSync = fd => {
+      sync(fd); if (swapped) return; swapped = true;
+      if (race === "parent") {
+        fs.renameSync(dirname(h.target), dirname(h.target) + ".moved");
+        fs.symlinkSync(dirname(h.target) + ".moved", dirname(h.target));
+      } else if (race === "temp") fs.linkSync(tmp, tmp + ".alias");
+      else { fs.unlinkSync(h.target); fs.symlinkSync(h.envFile, h.target); }
+    };
+    assert.equal((await h.call("install")).exitCode, 1); assert.deepEqual(h.serviceCalls(), []);
+    assert.equal(fs.readFileSync(h.envFile, "utf8"), h.envText);
+    if (race === "parent") assert.equal(fs.readFileSync(h.target, "utf8"), "old");
+  });
+  test(platform + ": symlink parent rejected before file creation", async t => {
+    const h = fixture(t, platform), outside = resolve(h.home, "outside"); fs.mkdirSync(outside);
+    fs.mkdirSync(dirname(dirname(h.target)), { recursive: true }); fs.symlinkSync(outside, dirname(h.target));
+    assert.equal((await h.call("install")).exitCode, 1);
+    assert.deepEqual(fs.readdirSync(outside), []); assert.deepEqual(h.serviceCalls(), []);
+  });
+  test(platform + ": last-moment target hardlink is replaced, never truncated", async t => {
+    const h = fixture(t, platform), rename = h.deps.fs.renameSync;
+    h.deps.fs.renameSync = (from, to) => { fs.linkSync(h.envFile, to); rename(from, to); };
+    assert.equal((await h.call("install")).exitCode, 0);
+    assert.equal(fs.readFileSync(h.envFile, "utf8"), h.envText);
+    assert.notEqual(fs.statSync(h.target).ino, fs.statSync(h.envFile).ino);
+  });
+}
+
 test("systemd example is generic, complete, env-file only and contains no personal paths", () => {
   const unit = fs.readFileSync(resolve("scripts/agy-telegram-bot.service.example"), "utf8");
   for (const value of ["[Unit]", "Description=AGY Telegram Bot", "After=network-online.target", "Wants=network-online.target",

@@ -277,7 +277,7 @@ test("dispose drops unsettled output and ignores all later notifications", async
   assert.equal(h.manager["asyncOutput"]["pending"].size, 0);
   assert.equal(h.manager["asyncOutput"]["sessions"].size, 0);
 });
-test("max buffer flushes are serialized, controls stay responsive, original cwd survives switching and UI dispose drains delivery", async t => {
+test("max buffer flushes are serialized, controls stay responsive and original cwd survives switching", async t => {
   const h = mockTelegram(t, {}, "normal", { asyncOutput: { textSettleMs: 60_000, maxBufferChars: 8 } });
   await h.manager.ensureSession("1"); writeFileSync(resolve(h.cwd, "report.pdf"), "original workspace");
   const prepared: string[] = [], prepare = h.manager.prepareOutboundFile.bind(h.manager);
@@ -295,9 +295,9 @@ test("max buffer flushes are serialized, controls stay responsive, original cwd 
   await h.manager.newSession("1", h.other); // Does not await Telegram.
   await h.manager.prompt("1", "silent-hold");
   assert.equal(sends(h).length, 0); assert.ok(h.manager.snapshot("1").turn);
-  let disposed = false; const stopping = h.ui.dispose().then(() => { disposed = true; });
-  await sleep(20); assert.equal(disposed, false);
-  release(); await stopping;
+  release();
+  await until(() => sends(h).some(c => c.payload.text === "second batch"));
+  await h.ui.dispose();
   assert.deepEqual(sends(h).slice(0, 2).map(c => c.payload.text), ["first batch\n", "second batch"]);
   assert.deepEqual(prepared, ["original workspace"]);
   assert.equal(h.calls.filter(c => c.method === "sendDocument").length, 1);

@@ -80,26 +80,51 @@ export function telegramError(error: unknown): TelegramErrorShape {
   const value = error as TelegramErrorShape & { error?: TelegramErrorShape };
   return value.error ?? value;
 }
-export async function telegramRetry<T>(operation: () => Promise<T>, sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))): Promise<T> {
+export function abortError(): Error { const error = new Error("operation_aborted"); error.name = "AbortError"; return error; }
+export function checkAbort(signal?: AbortSignal): void { if (signal?.aborted) throw abortError(); }
+// Also bounds callers/mocks that do not implement transport cancellation. Always observes late rejection.
+export function abortable<T>(operation: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return operation;
+  return new Promise<T>((resolve, reject) => {
+    const abort = () => { signal.removeEventListener("abort", abort); reject(abortError()); };
+    signal.addEventListener("abort", abort, { once: true });
+    operation.then(value => { signal.removeEventListener("abort", abort); resolve(value); },
+      error => { signal.removeEventListener("abort", abort); reject(error); });
+    if (signal.aborted) abort();
+  });
+}
+function retrySleep(ms: number, signal?: AbortSignal): Promise<void> {
+  checkAbort(signal);
+  return new Promise((resolve, reject) => {
+    const abort = () => { clearTimeout(timer); signal?.removeEventListener("abort", abort); reject(abortError()); };
+    const timer = setTimeout(() => { signal?.removeEventListener("abort", abort); resolve(); }, ms);
+    timer.unref();
+    signal?.addEventListener("abort", abort, { once: true });
+  });
+}
+export async function telegramRetry<T>(operation: () => Promise<T>, sleep?: (ms: number) => Promise<void>, signal?: AbortSignal): Promise<T> {
   for (let attempt = 0; ; attempt++) {
-    try { return await operation(); }
+    checkAbort(signal);
+    try { return await abortable(operation(), signal); }
     catch (error) {
+      checkAbort(signal);
       const e = telegramError(error);
       if (e.error_code !== 429 || attempt >= 4) throw error;
       const seconds = e.parameters?.retry_after;
-      await sleep(typeof seconds === "number" && Number.isFinite(seconds) && seconds >= 0 ? seconds * 1000 : 1000);
+      const ms = typeof seconds === "number" && Number.isFinite(seconds) && seconds >= 0 ? seconds * 1000 : 1000;
+      await (sleep ? abortable(sleep(ms), signal) : retrySleep(ms, signal));
     }
   }
 }
-export async function sendFormatted<T>(text: string, send: (body: string, parseMode?: "HTML") => Promise<T>,
-  sleep?: (ms: number) => Promise<void>): Promise<T> {
+export async function sendFormatted<T>(text: string, send: (body: string, parseMode?: "HTML", signal?: AbortSignal) => Promise<T>,
+  sleep?: (ms: number) => Promise<void>, signal?: AbortSignal): Promise<T> {
   // Rule-only output must not become an empty Telegram message.
   const html = toSafeHtml(text);
-  try { return await telegramRetry(() => send(html.trim() ? html : "—", "HTML"), sleep); }
+  try { return await telegramRetry(() => send(html.trim() ? html : "—", "HTML", signal), sleep, signal); }
   catch (error) {
     const e = telegramError(error);
     if (e.error_code === 400 && /parse entities|entity|unsupported start tag/i.test(e.description ?? ""))
-      return telegramRetry(() => send(text), sleep);
+      return telegramRetry(() => send(text, undefined, signal), sleep, signal);
     throw error;
   }
 }

@@ -20,7 +20,7 @@ export interface TelegramMockOptions {
   hasTopicsEnabled?: boolean;
   allowsUsersToCreateTopics?: boolean;
   // Return undefined to use the default response; throw to inject a failure.
-  api?: (method: string, payload: Record<string, unknown>) => unknown | Promise<unknown>;
+  api?: (method: string, payload: Record<string, unknown>, signal?: AbortSignal) => unknown | Promise<unknown>;
 }
 export function mockTelegram(t: TestContext, services: BotServices = {}, mode = "phase2", options: TelegramMockOptions & { historyArchiveEnabled?: boolean; contextWarnPercent?: number; sessionInstructions?: boolean; messageBatchMs?: number; albumDebounceMs?: number; locale?: LocalePreference; languageCode?: string; allowedIds?: number[]; asyncOutput?: AsyncOutputOptions } & RecoveryOptions = {}) {
   const h = setup(t, { mode, ...options });
@@ -37,11 +37,11 @@ export function mockTelegram(t: TestContext, services: BotServices = {}, mode = 
     allows_users_to_create_topics: options.allowsUsersToCreateTopics ?? false };
   ui.bot.botInfo = info;
   let nextTopic = 1000;
-  ui.bot.api.config.use(async (_prev, method, payload) => {
+  ui.bot.api.config.use(async (_prev, method, payload, signal) => {
     const record = payload as unknown as Record<string, unknown>;
     // Copy mutable inline keyboards so assertions see what was actually sent.
     calls.push({ method, payload: structuredClone(record) });
-    const intercepted = await options.api?.(method, record);
+    const intercepted = await options.api?.(method, record, signal as AbortSignal | undefined);
     if (intercepted !== undefined) return { ok: true, result: intercepted } as Awaited<ReturnType<typeof _prev>>;
     let result: unknown = true;
     if (method === "getMe") result = { ...info };

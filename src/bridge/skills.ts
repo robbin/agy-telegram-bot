@@ -1,9 +1,10 @@
-import { constants, closeSync, fstatSync, lstatSync, mkdirSync, openSync, readSync, readdirSync, realpathSync, writeFileSync, type Stats } from "node:fs";
+import { constants, closeSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, realpathSync, writeFileSync, type Stats } from "node:fs";
 import { resolve } from "node:path";
 import { canonicalPath, within } from "../config.js";
 import { log } from "../logger.js";
 import { cleanMemoryText, type MemoryOptions } from "./memory.js";
 import { isSensitivePath } from "./outbound-files.js";
+import { protectedStatePaths, readFdBounded } from "./file-safety.js";
 
 export const SKILL_FILENAME = "SKILL.md";
 export const SKILL_MANAGER_NAME = "skill-manager";
@@ -42,9 +43,9 @@ const rootPath = (options: SkillOptions) => resolve(options.defaultCwd, ".agents
 function checkPath(options: SkillOptions, path: string): string {
   const canonical = canonicalPath(path), roots = options.allowedRoots.map(canonicalPath);
   const lexicalRoots = [...options.allowedRoots.map(root => resolve(root)), ...roots];
-  const states = [resolve(options.stateFile), canonicalPath(options.stateFile)];
+  const states = protectedStatePaths(options.stateFile);
   const blocked = (p: string) => isSensitivePath(p) || states.some(state =>
-    within(p, state) || within(state, p) || p.startsWith(state + "."));
+    p === state || within(state, p) || p.startsWith(state + "."));
   if (!lexicalRoots.some(root => within(path, root)) || !roots.some(root => within(canonical, root)) ||
     blocked(path) || blocked(canonical)) throw new Error("unsafe skill path");
   return canonical;
@@ -88,7 +89,7 @@ export function seedSkillManager(options: SkillOptions & { autoSeedSkillManager?
     const existing = () => {
       verifyDirectories(options, dirs); checkPath(options, filePath);
       const stat = lstatSync(filePath);
-      if (!stat.isFile() || stat.isSymbolicLink()) throw new Error("unsafe existing skill");
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) throw new Error("unsafe existing skill");
       return { kind: "exists" } as const;
     };
     try { return existing(); } catch (error) { if (!missing(error)) throw error; }
@@ -101,7 +102,7 @@ export function seedSkillManager(options: SkillOptions & { autoSeedSkillManager?
     }
     verifyDirectories(options, dirs);
     const stat = fstatSync(fd), after = lstatSync(filePath);
-    if (!stat.isFile() || !after.isFile() || after.isSymbolicLink() || stat.dev !== after.dev || stat.ino !== after.ino)
+    if (!stat.isFile() || stat.nlink !== 1 || after.nlink !== 1 || !after.isFile() || after.isSymbolicLink() || stat.dev !== after.dev || stat.ino !== after.ino)
       throw new Error("skill file changed");
     verifyDirectories(options, dirs); checkPath(options, filePath);
     writeFileSync(fd, BUILTIN_SKILL_MANAGER_MD, "utf8");
@@ -153,17 +154,15 @@ function loadSkill(options: SkillOptions, name: string): SkillRead {
   try {
     const dirs = directories(options, name), path = resolve(rootPath(options), name, SKILL_FILENAME);
     const canonical = checkPath(options, path), before = lstatSync(path);
-    if (!before.isFile() || before.isSymbolicLink()) return { kind: "skipped" };
+    if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1) return { kind: "skipped" };
     fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const stat = fstatSync(fd), after = lstatSync(path);
     verifyDirectories(options, dirs);
-    if (!stat.isFile() || stat.size > MAX_SKILL_FILE_BYTES || !(stat.mode & 0o444) ||
+    if (!stat.isFile() || stat.nlink !== 1 || after.nlink !== 1 || stat.size > MAX_SKILL_FILE_BYTES || !(stat.mode & 0o444) ||
       stat.dev !== before.dev || stat.ino !== before.ino || !after.isFile() || after.isSymbolicLink() ||
       after.dev !== stat.dev || after.ino !== stat.ino || realpathSync(path) !== canonical) return { kind: "skipped" };
-    const data = Buffer.alloc(MAX_SKILL_FILE_BYTES + 1);
-    let length = 0, count;
-    while (length < data.length && (count = readSync(fd, data, length, data.length - length, null)) > 0) length += count;
-    if (length > MAX_SKILL_FILE_BYTES || data.subarray(0, length).includes(0)) return { kind: "skipped" };
+    const data = readFdBounded(fd, MAX_SKILL_FILE_BYTES), length = data.length;
+    if (data.includes(0)) return { kind: "skipped" };
     verifyDirectories(options, dirs);
     const subdirs = ["scripts", "references", "examples", "resources"].filter(subdir => {
       try {
