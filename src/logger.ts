@@ -5,12 +5,17 @@ export type LogEvent = "unauthorized_blocked" | "outbound_file_blocked" | "topic
   "startup_failed" | "started" | "stopped" | "state_invalid" | "stall_detected" | "stall_recovery" |
   "cron_config_invalid" | "cron_state_invalid" | "cron_run_started" | "cron_run_completed" | "cron_run_silent" |
   "cron_run_failed" | "cron_run_timeout" | "cron_run_cancelled" | "cron_skipped_busy" | "cron_skipped_unapproved";
+let logStream: "stdout" | "stderr" = "stdout";
+export function setLogStream(stream: "stdout" | "stderr"): void { logStream = stream; }
+
 export function log(event: LogEvent, fields: { pid?: number; count?: number; attempt?: number } = {}): void {
-  console.log(JSON.stringify({ time: new Date().toISOString(), event,
+  const line = JSON.stringify({ time: new Date().toISOString(), event,
     ...(event === "startup_failed" ? { hint: "请检查 .env、Node.js >=24 与 agy >=1.5.15；认证失败请在宿主机终端运行 agy 或 agy acp --login。" } : {}),
     ...(typeof fields.pid === "number" ? { pid: fields.pid } : {}),
     ...(typeof fields.attempt === "number" ? { attempt: fields.attempt } : {}),
-    ...(typeof fields.count === "number" ? { count: fields.count } : {}) }));
+    ...(typeof fields.count === "number" ? { count: fields.count } : {}) });
+  if (logStream === "stderr") process.stderr.write(line + "\n");
+  else console.log(line);
 }
 
 export function redact(text: string, locale: Locale = "en"): string {

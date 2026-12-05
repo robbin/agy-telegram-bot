@@ -1,0 +1,333 @@
+import test, { type TestContext } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync, rmSync, symlinkSync, statSync, realpathSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { resolve } from "node:path";
+import { spawn } from "node:child_process";
+import { Readable, Writable } from "node:stream";
+import { loadBrainConfig, sanitizeChildEnv } from "../src/config.js";
+import { buildSessionInstructions } from "../src/bridge/instructions.js";
+import { AcpProxy, forwardNdjson, ndjsonFrames, parseProxyArgs, MAX_FRAME_BYTES, MAX_TRACKED_SESSIONS } from "../src/acp/proxy.js";
+import { MAX_HISTORY_TEXT_CHARS } from "../src/bridge/history.js";
+import { log, setLogStream } from "../src/logger.js";
+
+type Frame = Record<string, any>;
+const wire = (value: Frame) => JSON.stringify({ jsonrpc: "2.0", ...value }) + "\n";
+const fixture = resolve("tests/fixture-acp-proxy.mjs");
+function setup(t: TestContext, extra: NodeJS.ProcessEnv = {}) {
+  const root = realpathSync(mkdtempSync(resolve(tmpdir(), "acp-proxy-"))), cwd = resolve(root, "brain"), other = resolve(root, "project");
+  mkdirSync(other);
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const env = { DEFAULT_CWD: cwd, STATE_FILE: resolve(root, "state.json"), ALLOWED_CWD_ROOTS: root,
+    AUTO_SEED_SKILL_MANAGER: "false", AGY_BINARY: process.execPath, ...extra };
+  const config = loadBrainConfig(env, root), proxy = new AcpProxy(config);
+  const up = (frame: Frame) => JSON.parse(proxy.upstream(wire(frame))) as Frame;
+  const down = (frame: Frame) => proxy.downstream(wire(frame));
+  const create = (sessionId = "s1", id: string | number = 1) => {
+    up({ id, method: "session/new", params: { cwd: other } }); down({ id, result: { sessionId } });
+  };
+  const prompt = (prompt: unknown, id = 2, params = {}) => up({ id, method: "session/prompt", params: { sessionId: "s1", prompt, ...params } });
+  const chunk = (text: string, sessionId = "s1") => down({ method: "session/update", params: { sessionId,
+    update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } } });
+  const history = (): Frame[] => existsSync(resolve(cwd, "history")) ? readdirSync(resolve(cwd, "history")).flatMap(file =>
+    readFileSync(resolve(cwd, "history", file), "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line))) : [];
+  return { root, cwd, other, env, config, proxy, up, down, create, prompt, chunk, history };
+}
+function launch(t: TestContext, env: NodeJS.ProcessEnv, args = [fixture, "acp"]) {
+  const child = spawn(process.execPath, ["--import", "tsx", resolve("src/acp-proxy.ts"), ...args], {
+    env: { ...process.env, ...env }, stdio: ["pipe", "pipe", "pipe"],
+  });
+  child.stdin.on("error", () => { /* Expected EPIPE in shutdown/failure tests. */ });
+  let stdout = "", stderr = "", buffer = "";
+  const frames: Frame[] = [];
+  child.stdout.setEncoding("utf8").on("data", data => {
+    stdout += data; buffer += data;
+    for (;;) {
+      const at = buffer.indexOf("\n"); if (at < 0) break;
+      const line = buffer.slice(0, at); buffer = buffer.slice(at + 1);
+      try { frames.push(JSON.parse(line)); } catch { frames.push({ invalid: line }); }
+    }
+  });
+  child.stderr.setEncoding("utf8").on("data", data => { stderr += data; });
+  const closed = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(res => child.once("close", (code, signal) => res({ code, signal })));
+  t.after(async () => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM"); await closed; });
+  const wait = async (predicate: (f: Frame) => boolean): Promise<Frame> => {
+    const deadline = Date.now() + 10_000;
+    while (Date.now() < deadline) {
+      const frame = frames.find(predicate); if (frame) return frame;
+      if (child.exitCode !== null || child.signalCode !== null) throw new Error("fixture exited: " + stderr);
+      await new Promise(res => setTimeout(res, 5));
+    }
+    throw new Error("fixture timeout: " + stderr);
+  };
+  return { child, closed, frames, wait, stdout: () => stdout, stderr: () => stderr,
+    send: (frame: Frame) => child.stdin.write(wire(frame)),
+    request: async (frame: Frame) => { child.stdin.write(wire(frame)); return wait(f => f.id === frame.id); } };
+}
+
+test("brain configuration is Telegram-free, isolated, read-only when requested; env sanitizer copies", t => {
+  const h = setup(t);
+  const fresh = resolve(h.root, "fresh");
+  const config = loadBrainConfig({ DEFAULT_CWD: fresh, TELEGRAM_BOT_TOKEN: "", TELEGRAM_ALLOWED_USER_IDS: "invalid" }, h.root, { readOnly: true });
+  assert.equal(config.proxySource, "paseo"); assert.equal(config.historyArchiveEnabled, true);
+  assert.equal(config.autoSeedSkillManager, true); assert.equal(config.agyBinary, "agy");
+  assert.equal(config.stateFile, resolve(h.root, ".config/agy-telegram-bot/state.json"));
+  assert.deepEqual(config.allowedCwdRoots, [h.root]); assert.equal(existsSync(fresh), false);
+  const defaults = loadBrainConfig({}, h.root, { readOnly: true });
+  assert.equal(defaults.defaultCwd, resolve(h.root, ".agy-telegram-bot"));
+  for (const extra of [{ ACP_PROXY_SOURCE: "../bad" }, { ACP_PROXY_SOURCE: "x".repeat(33) },
+    { HISTORY_ARCHIVE_ENABLED: "yes" }, { AUTO_SEED_SKILL_MANAGER: "0" }, { AGY_BINARY: "" },
+    { STATE_FILE: resolve(fresh, "state.json") }, { ALLOWED_CWD_ROOTS: h.other }]) {
+    assert.throws(() => loadBrainConfig({ ...h.env, DEFAULT_CWD: fresh, ...extra }, h.root));
+    assert.equal(existsSync(fresh), false);
+  }
+  const link = resolve(h.root, "state-link"); writeFileSync(resolve(h.cwd, "target"), "sentinel"); symlinkSync(resolve(h.cwd, "target"), link);
+  assert.throws(() => loadBrainConfig({ ...h.env, STATE_FILE: link }, h.root));
+  loadBrainConfig({ ...h.env, DEFAULT_CWD: fresh }, h.root);
+  assert.equal(statSync(fresh).mode & 0o777, 0o700);
+  assert.equal(existsSync(h.config.stateFile), false);
+  const env = { TELEGRAM_BOT_TOKEN: "fake", TELEGRAM_ALLOWED_USER_IDS: "1", KEEP: "yes" };
+  assert.deepEqual(sanitizeChildEnv(env), { KEEP: "yes" }); assert.equal(env.TELEGRAM_BOT_TOKEN, "fake");
+});
+
+test("ACP instruction channel includes shared safe brain files and cross-cwd skills, no Telegram/cron", t => {
+  const h = setup(t);
+  writeFileSync(resolve(h.cwd, "BOT.md"), "Custom identity"); writeFileSync(resolve(h.cwd, "MEMORY.md"), "Stable preference");
+  const skills = resolve(h.cwd, ".agents/skills/demo"); mkdirSync(skills, { recursive: true });
+  writeFileSync(resolve(skills, "SKILL.md"), "---\nname: demo\ndescription: Demo skill\n---\nPRIVATE_SKILL_BODY");
+  const result = buildSessionInstructions({ defaultCwd: h.cwd, allowedRoots: [h.root], stateFile: h.config.stateFile, sessionCwd: h.other, channel: "acp" });
+  assert.match(result.text, /^\[Shared Brain Session Instructions\]/);
+  assert.match(result.text, /\[End Shared Brain Session Instructions\]$/);
+  for (const text of ["Custom identity", "Stable preference", "16 KiB", resolve(h.cwd, "history/YYYY-MM.jsonl"), resolve(skills, "SKILL.md"), "native discovery in new sessions"]) assert.ok(result.text.includes(text), text);
+  assert.doesNotMatch(result.text, /Telegram|\[\[send-file:|schedules\.json|\/cron|\/new|PRIVATE_SKILL_BODY/);
+});
+
+test("new session injects exactly once, preserves extensions and non-text blocks; unknown frames byte-identical", t => {
+  const h = setup(t); h.create();
+  const image = { type: "image", data: "eA==", mimeType: "image/png", _meta: { vendor: 1 } };
+  const result = h.prompt([image, { type: "text", text: "hello", custom: 7 }, { type: "resource_link", uri: "file:///example" }], 2, { _meta: { host: true } });
+  assert.deepEqual(result.params.prompt[0], image); assert.match(result.params.prompt[1].text, /Shared Brain Session Instructions/);
+  assert.equal(result.params.prompt[1].custom, 7); assert.deepEqual(result.params._meta, { host: true });
+  assert.equal(h.prompt("second", 3).params.prompt, "second");
+  assert.deepEqual(h.history().map(r => r.text), ["[image]\nhello\n[attachment]", "second"]);
+  const raw = ' { "jsonrpc":"2.0", "method":"vendor/unknown", "params":{"x":1}, "extension":true }\r\n';
+  assert.equal(h.proxy.upstream(raw), raw); assert.equal(h.proxy.downstream(raw), raw);
+  assert.equal(h.proxy.upstream("not-json\n"), "not-json\n");
+  h.up({ method: "session/close", params: { sessionId: "s1" } });
+  assert.equal(h.prompt("closed", 4).params.prompt, "closed");
+});
+
+test("image-only prompt gets a new text block; slash and recovery skip pending injection and archive", t => {
+  const h = setup(t); h.create();
+  for (const [i, text] of [" /compact", "/swarm do work", "\n[System Auto-Recovery] continue"].entries()) {
+    assert.equal(h.prompt(text, i + 2).params.prompt, text); h.chunk("not a user reply"); h.down({ id: i + 2, result: {} });
+  }
+  assert.equal(h.history().length, 0);
+  const image = { type: "image", data: "eA==", mimeType: "image/png" };
+  const result = h.prompt([image], 8);
+  assert.match(result.params.prompt[0].text, /Shared Brain/); assert.deepEqual(result.params.prompt[1], image);
+  assert.equal(h.history()[0]!.text, "[image]");
+  assert.equal(h.prompt("[System Auto-Recovery] later", 9).params.prompt, "[System Auto-Recovery] later");
+  assert.equal(h.prompt("ordinary", 10).params.prompt, "ordinary");
+});
+
+test("load never injects or archives replay, but subsequent live messages preserve cwd", t => {
+  const h = setup(t);
+  h.up({ id: "load", method: "session/load", params: { sessionId: "s1", cwd: h.other } });
+  h.chunk("REPLAY"); h.down({ id: "load", result: {} });
+  assert.equal(h.prompt("after load").params.prompt, "after load");
+  h.chunk("one "); h.chunk("two🙂"); h.down({ id: 2, result: { stopReason: "end_turn" } });
+  assert.deepEqual(h.history().map(r => [r.role, r.cwd, r.text]), [["user", h.other, "after load"], ["assistant", h.other, "one two🙂"]]);
+  assert.equal(existsSync(h.config.stateFile), false);
+});
+
+test("bidirectional archive strips secrets and instruction headers, handles errors/cancel and caps reply memory", t => {
+  const h = setup(t, { ACP_PROXY_SOURCE: "test-host" }); h.create();
+  h.prompt("hello password=fake-secret"); h.chunk("First "); h.chunk("reply token=fake-token"); h.down({ id: 2, result: { stopReason: "cancelled" } });
+  h.prompt("next", 3); h.chunk("failed body"); h.down({ id: 3, error: { code: -1, message: "failure" } });
+  h.prompt("large", 4); h.chunk("x".repeat(MAX_HISTORY_TEXT_CHARS * 5)); h.chunk("ignored tail"); h.down({ id: 4, result: {} });
+  const rows = h.history();
+  assert.equal(rows[1]!.kind, "partial"); assert.equal(rows[3]!.kind, "partial"); assert.equal(rows[5]!.kind, "message");
+  assert.equal(rows[5]!.text.length, MAX_HISTORY_TEXT_CHARS); assert.equal(rows[5]!.truncated, true);
+  assert.ok(rows.every(r => r.chatKey === "test-host" && r.sessionId === "s1" && r.cwd === h.other));
+  assert.doesNotMatch(JSON.stringify(rows), /fake-secret|fake-token|Shared Brain Session Instructions/);
+  assert.match(rows[0]!.text, /sensitive field hidden/);
+});
+
+test("history disabled writes nothing; failures and RPC id types remain isolated; tracker cap", t => {
+  const h = setup(t, { HISTORY_ARCHIVE_ENABLED: "false" });
+  h.up({ id: 1, method: "session/new", params: { cwd: h.other } }); h.down({ id: 1, error: { code: -1 } });
+  h.down({ id: 1, result: { sessionId: "s1" } }); assert.equal(h.prompt("unknown").params.prompt, "unknown");
+  h.create("s1", "1"); h.up({ id: 1, method: "session/load", params: { cwd: h.other, sessionId: "s2" } });
+  h.down({ id: 1, result: {} }); assert.match(h.prompt("first").params.prompt, /Shared Brain/);
+  h.chunk("reply"); h.down({ id: 2, result: {} }); assert.equal(existsSync(resolve(h.cwd, "history")), false);
+  for (let i = 0; i <= MAX_TRACKED_SESSIONS; i++) h.create("bounded-" + i, i + 100);
+  assert.equal(h.prompt("evicted").params.prompt, "evicted");
+});
+
+test("interleaved sessions archive only their own active prompt, not tools/thoughts or replay", t => {
+  const h = setup(t); h.create(); h.create("s2", 10);
+  h.prompt("one", 2); h.prompt("two", 3, { sessionId: "s2" });
+  h.chunk("A", "s1"); h.chunk("B", "s2");
+  h.down({ method: "session/update", params: { sessionId: "s1", update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "hidden" } } } });
+  h.down({ id: 3, result: {} }); h.down({ id: 2, result: {} }); h.chunk("late replay");
+  assert.deepEqual(h.history().filter(r => r.role === "assistant").map(r => [r.sessionId, r.text]), [["s2", "B"], ["s1", "A"]]);
+});
+
+test("server permission requests and host replies are transparent, even with overlapping RPC ids", t => {
+  const h = setup(t); h.create(); h.prompt("ordinary", 2);
+  const request = ' {"jsonrpc":"2.0","id":2,"method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"rawInput":{"x":1}}},"vendor":7}\r\n';
+  const response = ' {"jsonrpc":"2.0","id":2,"result":{"outcome":{"outcome":"selected","optionId":"allow"}},"vendor":7}\n';
+  assert.equal(h.proxy.downstream(request), request); assert.equal(h.proxy.upstream(response), response);
+  h.chunk("authorized reply"); h.down({ id: 2, result: { stopReason: "end_turn" } });
+  assert.equal(h.history().at(-1)!.text, "authorized reply");
+});
+
+test("overlapping prompt responses do not clear the newer session reply buffer", t => {
+  const h = setup(t); h.create();
+  h.prompt("first", 2); h.chunk("old reply"); h.prompt("steer", 3);
+  h.down({ id: 2, result: { stopReason: "cancelled" } }); h.chunk("new reply"); h.down({ id: 3, result: {} });
+  assert.deepEqual(h.history().filter(r => r.role === "assistant").map(r => [r.text, r.kind]), [["old reply", "partial"], ["new reply", "message"]]);
+});
+
+test("framing preserves UTF-8, CRLF, empty frames and EOF, and rejects oversize in either direction", async () => {
+  const source = ' {"text":"你好🙂"}\r\n\n{"tail":true}';
+  const frames: string[] = [];
+  for await (const frame of ndjsonFrames(Readable.from([...Buffer.from(source)].map(byte => Buffer.from([byte]))))) frames.push(frame);
+  assert.equal(frames.join(""), source); assert.equal(frames.length, 3);
+  await assert.rejects(async () => { for await (const _ of ndjsonFrames(Readable.from([Buffer.alloc(MAX_FRAME_BYTES + 1)]))) { /* consume */ } }, /frame_too_large/);
+  await assert.rejects(async () => { for await (const _ of ndjsonFrames(Readable.from([Buffer.from("🙂🙂")]), 7)) { /* consume */ } }, /frame_too_large/);
+  const sink = new Writable({ write(_data, _enc, cb) { cb(); } });
+  await assert.rejects(forwardNdjson(Readable.from(["{}\n"]), sink, () => "x".repeat(MAX_FRAME_BYTES + 1)), /frame_too_large/);
+});
+
+test("serial frame forwarding honors backpressure without read-ahead loss or concurrent writes", async () => {
+  let busy = 0, maximum = 0, drains = 0; const received: string[] = [];
+  const sink = new Writable({ highWaterMark: 1, write(data, _enc, cb) {
+    maximum = Math.max(maximum, ++busy);
+    setTimeout(() => { received.push(data.toString()); busy--; cb(); }, 1);
+  } });
+  sink.on("drain", () => drains++);
+  const frames = Array.from({ length: 100 }, (_, i) => wire({ id: i, result: "🙂" }));
+  await forwardNdjson(Readable.from(frames), sink, f => f);
+  assert.deepEqual(received, frames); assert.equal(maximum, 1); assert.equal(drains, 100);
+});
+
+test("failed write rejects without an unhandled stream error", async () => {
+  const sink = new Writable({ write(_data, _enc, cb) { cb(new Error("fixture write failure")); } });
+  await assert.rejects(forwardNdjson(Readable.from(["{}\n"]), sink, f => f), /fixture write failure/);
+});
+
+test("logger retains stdout default and offers stderr routing", t => {
+  const out: string[] = [], err: string[] = [];
+  t.mock.method(console, "log", (line: string) => out.push(line));
+  t.mock.method(process.stderr, "write", ((line: string) => { err.push(line); return true; }) as typeof process.stderr.write);
+  t.after(() => setLogStream("stdout"));
+  log("started"); setLogStream("stderr"); log("history_write_failed");
+  assert.equal(JSON.parse(out[0]!).event, "started"); assert.equal(JSON.parse(err[0]!).event, "history_write_failed");
+});
+
+test("env-file parser fills only undefined values, supports fallback and never mutates source", t => {
+  const h = setup(t), file = resolve(h.root, "fixture.env");
+  writeFileSync(file, 'export FIXTURE_CHOICE="file"\nEMPTY=file\nTELEGRAM_BOT_TOKEN=fake\n');
+  const env = { AGY_BOT_ENV_FILE: file, FIXTURE_CHOICE: "explicit", EMPTY: "" };
+  const parsed = parseProxyArgs(["--version"], env);
+  assert.deepEqual(parsed.forwardArgs, ["--version"]); assert.equal(parsed.mergedEnv.FIXTURE_CHOICE, "explicit");
+  assert.equal(parsed.mergedEnv.EMPTY, ""); assert.equal("TELEGRAM_BOT_TOKEN" in env, false);
+  assert.throws(() => parseProxyArgs(["--env-file"], {}));
+});
+
+for (const args of [["--version"], ["-p", "/usage", "--output-format", "json"]]) test("non-ACP fast pass-through: " + args.join(" "), { timeout: 15_000 }, async t => {
+  const h = setup(t), missing = resolve(h.root, "must-not-create"), file = resolve(h.root, "fixture.env");
+  writeFileSync(file, "FIXTURE_CHOICE=file\nTELEGRAM_BOT_TOKEN=fake\nTELEGRAM_ALLOWED_USER_IDS=bad\n");
+  const cli = launch(t, { ...h.env, DEFAULT_CWD: missing, STATE_FILE: resolve(missing, "state.json"),
+    ACP_PROXY_SOURCE: "invalid/source", HISTORY_ARCHIVE_ENABLED: "invalid", FIXTURE_CHOICE: "explicit", FIXTURE_EXIT: "23" },
+  ["--env-file", file, fixture, ...args]);
+  const exit = await cli.closed; assert.equal(exit.code, 23); assert.equal(exit.signal, null);
+  assert.deepEqual(JSON.parse(cli.stdout()), { args, token: false, ids: false, choice: "explicit" });
+  assert.equal(cli.stderr(), ""); assert.equal(existsSync(missing), false);
+});
+
+test("non-ACP termination signal is preserved", { timeout: 15_000 }, async t => {
+  const h = setup(t), cli = launch(t, { ...h.env, FIXTURE_SIGNAL: "SIGTERM" }, [fixture, "--version"]);
+  assert.equal((await cli.closed).signal, "SIGTERM");
+});
+
+test("CLI stdout stays RPC-only with skipped BOT, truncated MEMORY, failed history/skill seed; stderr passes through", { timeout: 15_000 }, async t => {
+  const h = setup(t);
+  mkdirSync(resolve(h.cwd, "BOT.md")); writeFileSync(resolve(h.cwd, "MEMORY.md"), "m".repeat(20 * 1024));
+  writeFileSync(resolve(h.cwd, "history"), "blocked"); writeFileSync(resolve(h.cwd, ".agents"), "blocked");
+  const cli = launch(t, { ...h.env, AUTO_SEED_SKILL_MANAGER: "true", TELEGRAM_BOT_TOKEN: "fake", TELEGRAM_ALLOWED_USER_IDS: "bad", FIXTURE_CHOICE: "explicit" });
+  await cli.wait(f => f.method === "fixture/ready");
+  const environment = await cli.request({ id: 20, method: "fixture/env" });
+  assert.equal(environment.result.token, false); assert.equal(environment.result.ids, false);
+  assert.deepEqual(environment.result.args, ["acp"]);
+  await cli.request({ id: 1, method: "session/new", params: { cwd: h.other } });
+  const response = await cli.request({ id: 2, method: "session/prompt", params: { sessionId: "s1", prompt: "first", _meta: { x: 1 } } });
+  assert.match(response.result.echo.prompt, /Shared Brain/); assert.deepEqual(response.result.echo._meta, { x: 1 });
+  const second = await cli.request({ id: 3, method: "session/prompt", params: { sessionId: "s1", prompt: "second" } });
+  assert.equal(second.result.echo.prompt, "second");
+  cli.child.stdin.end(); await cli.closed;
+  for (const line of cli.stdout().trim().split("\n")) assert.equal(JSON.parse(line).jsonrpc, "2.0");
+  for (const event of ["bot_instructions_skipped", "memory_truncated", "history_write_failed", "skill_seed_failed"]) {
+    assert.ok(cli.stderr().includes(event), event); assert.ok(!cli.stdout().includes('"event":"' + event + '"'));
+  }
+  assert.match(cli.stderr(), /fixture authentication diagnostic/);
+});
+
+test("CLI load replay and live archive; env-file fallback; all forwarded flags retained", { timeout: 15_000 }, async t => {
+  const h = setup(t), file = resolve(h.root, "fixture.env");
+  writeFileSync(file, "TELEGRAM_BOT_TOKEN=fake\nTELEGRAM_ALLOWED_USER_IDS=invalid\nFIXTURE_CHOICE=file\n");
+  const cli = launch(t, { ...h.env, AGY_BOT_ENV_FILE: file, FIXTURE_CHOICE: "explicit" }, [fixture, "acp", "--disable-telemetry", "--process-per-session"]);
+  await cli.wait(f => f.method === "fixture/ready");
+  const environment = await cli.request({ id: 50, method: "fixture/env" });
+  assert.deepEqual(environment.result, { args: ["acp", "--disable-telemetry", "--process-per-session"], token: false, ids: false, choice: "explicit" });
+  await cli.request({ id: 1, method: "session/load", params: { sessionId: "loaded", cwd: h.other } });
+  const reply = await cli.request({ id: 2, method: "session/prompt", params: { sessionId: "loaded", prompt: "hello", cancel: true } });
+  assert.equal(reply.result.echo.prompt, "hello");
+  assert.deepEqual(h.history().map(r => [r.role, r.cwd, r.kind, r.text]), [
+    ["user", h.other, "message", "hello"], ["assistant", h.other, "partial", "你好🙂 complete reply"],
+  ]);
+  cli.child.stdin.end(); await cli.closed;
+});
+
+test("child exit drains final output before preserving its exit code", { timeout: 15_000 }, async t => {
+  const h = setup(t), cli = launch(t, h.env);
+  await cli.wait(f => f.method === "fixture/ready");
+  cli.send({ id: 7, method: "fixture/exit" });
+  assert.equal((await cli.closed).code, 7);
+  assert.equal(cli.frames.find(f => f.id === 7)!.result.tail, "尾🙂".repeat(100_000));
+});
+
+test("EOF reclaims child even when its stdin writer is blocked on drain", { timeout: 15_000 }, async t => {
+  const h = setup(t), cli = launch(t, { ...h.env, FIXTURE_BLOCKED_INPUT: "true" });
+  await cli.wait(f => f.method === "fixture/ready");
+  cli.child.stdin.end(wire({ id: 1, method: "fixture/blocked", params: { text: "x".repeat(1024 * 1024) } }));
+  await cli.closed;
+});
+
+for (const direction of ["upstream", "downstream"]) test("oversize " + direction + " frame fails closed and reaps child", { timeout: 15_000 }, async t => {
+  const h = setup(t), cli = launch(t, h.env);
+  await cli.wait(f => f.method === "fixture/ready");
+  if (direction === "upstream") cli.child.stdin.write("x".repeat(MAX_FRAME_BYTES + 1));
+  else cli.send({ id: 1, method: "fixture/oversize" });
+  assert.equal((await cli.closed).code, 1);
+  assert.ok(cli.frames.every(f => f.jsonrpc === "2.0"));
+});
+
+test("spawn failure is stderr-only and exits nonzero", { timeout: 15_000 }, async t => {
+  const h = setup(t), cli = launch(t, { ...h.env, AGY_BINARY: resolve(h.root, "not-installed") });
+  assert.equal((await cli.closed).code, 1); assert.equal(cli.stdout(), "");
+});
+
+for (const trigger of ["stdin", "SIGINT", "SIGTERM"] as const) test("process group is reclaimed on " + trigger, { timeout: 15_000 }, async t => {
+  const h = setup(t), cli = launch(t, { ...h.env, FIXTURE_GROUP: "true" });
+  const ready = await cli.wait(f => f.method === "fixture/ready");
+  if (trigger === "stdin") cli.child.stdin.end(); else cli.child.kill(trigger);
+  const exit = await cli.closed;
+  if (trigger !== "stdin") assert.equal(exit.signal, trigger);
+  const gone = (pid: number) => { try { process.kill(pid, 0); return false; } catch (e) { return (e as NodeJS.ErrnoException).code === "ESRCH"; } };
+  const deadline = Date.now() + 2000;
+  while (Date.now() < deadline && (!gone(ready.params.pid) || !gone(ready.params.worker))) await new Promise(res => setTimeout(res, 10));
+  assert.ok(gone(ready.params.pid), "leader reaped"); assert.ok(gone(ready.params.worker), "worker reaped");
+});

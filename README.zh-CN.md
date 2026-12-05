@@ -221,6 +221,56 @@ Bot 专属技能固定放在 `<DEFAULT_CWD>/.agents/skills/<name>/SKILL.md`，�
 - 每次任务新建临时 ACP 会话，完成／超时／取消后关闭，与普通对话、恢复及 state.json version 1 隔离。结果复用 Markdown、表格与安全文件回传，以任务 cwd 解析文件；成功可见正文在开启归档时记为 `kind: "scheduled"`、带 `[cron: id]` 前缀。删除话题停止交付且无回落。
 - 配置读写拒绝符号链接、硬链接、不安全／敏感路径及替换竞态；文件回传、BOT.md、记忆和技能读取统一保护状态路径、拒绝硬链接并有界分块读取；相同配置失败态不反复刷日志。禁止在 Prompt／配置内写密钥或外部不可信注入；首轮协议要求每次任务增改删前完整展示计划并获用户确认。
 
+## Paseo / 通用 ACP 共享大脑代理
+
+`dist/acp-proxy.js` 提供兼容官方 CLI 契约的入口：ACP 会话上下文独立，共享 `DEFAULT_CWD` 下的 `BOT.md`、`MEMORY.md`、`.agents/skills/` 和月度 `history/YYYY-MM.jsonl`。不要求 Telegram 凭据，也不打开 Telegram 状态文件。
+
+```sh
+pnpm build
+node dist/acp-proxy.js --env-file /absolute/path/to/brain.env acp --disable-telemetry
+# 终端调用快捷方式：pnpm acp-proxy --env-file /absolute/path/to/brain.env acp
+```
+
+`brain.env` 示例（无需 Telegram 凭据）：
+
+```dotenv
+DEFAULT_CWD=/absolute/path/to/shared-brain
+ALLOWED_CWD_ROOTS=/absolute/path/to
+STATE_FILE=/absolute/path/to/isolated-config/state.json
+AGY_BINARY=/absolute/path/to/agy
+HISTORY_ARCHIVE_ENABLED=true
+AUTO_SEED_SKILL_MANAGER=true
+ACP_PROXY_SOURCE=paseo
+```
+
+默认值与 Bot 一致：大脑目录 `~/.agy-telegram-bot`，状态路径 `~/.config/agy-telegram-bot/state.json`，允许根目录 `[home]`，二进制 `agy`，归档与技能种子均开启。`STATE_FILE` 只作隔离校验，必须位于大脑目录之外。`ACP_PROXY_SOURCE` 默认为 `paseo`，作为归档的 `chatKey`，限 1–32 个字母、数字、点、下划线或短横线。`--env-file` 优先于 `AGY_BOT_ENV_FILE`；显式环境变量（含空字符串）优先于文件值。启动子进程前始终删除两个 Telegram 环境变量。
+
+使用已注册 `better-paseo-antigravity-custom` 的插件版本时，可手动把以下示例合并到 Paseo 配置，替换为自己的绝对路径：
+
+```json
+{
+  "agents": {
+    "providers": {
+      "better-paseo-antigravity-custom": {
+        "label": "Antigravity · 共享大脑",
+        "command": [
+          "/absolute/path/to/node",
+          "/absolute/path/to/agy-telegram-bot/dist/acp-proxy.js",
+          "--env-file", "/absolute/path/to/brain.env",
+          "acp", "--disable-telemetry"
+        ]
+      }
+    }
+  }
+}
+```
+
+不要为该插件 Provider 覆写添加 `extends: "acp"`。手动配置后重载 Paseo；其他 ACP 宿主使用同一可执行文件和参数数组。宿主应直接运行 Node，不要通过 `pnpm`，以免脚本横幅污染协议 stdout。`--env-file` 放在 `acp` 前，插件探测 `--version` 和 `-p /usage --output-format json` 时会保留此前缀。非 ACP 调用原样透传参数、退出码与信号，不校验或创建大脑目录。`AGY_BINARY` 必须指向真正的官方 CLI，不能指回代理自身。
+
+仅新会话的首条普通消息注入共享大脑指令；`session/load` 恢复、斜杠命令和 `[System Auto-Recovery]` 不注入。命令／恢复提示与历史回放不归档；普通用户原文和实时助手正文带会话 cwd 归档并复用已有脱敏，取消／错误回复标为 `partial`。设 `HISTORY_ARCHIVE_ENABLED=false` 可关闭写入。代理内置指令不含 Telegram 文件回传或定时任务说明，但自定义 `BOT.md` 内容仍原样包含。
+
+单帧上限 16 MiB，跟踪表上限 512 条，助手归档沿用 16,000 字符上限。权限、工具和未知协议扩展原样透传，不改变官方 CLI 登录态，也不把新会话变成历史恢复。日志与子进程原始诊断只走 stderr（诊断可能含登录链接）；stdin 关闭或终止信号触发 POSIX 进程组清理。共享文件不是自动合并服务：多个 Agent 同时编辑记忆或技能时仍需协调。
+
 ## 环境变量配置
 
 完整模板见 [`.env.example`](./.env.example)：

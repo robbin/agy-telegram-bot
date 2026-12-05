@@ -11,6 +11,7 @@
     "typecheck": "tsc --noEmit",
     "build": "tsc -p tsconfig.build.json",
     "start": "node --env-file-if-exists=.env dist/index.js",
+    "acp-proxy": "node dist/acp-proxy.js",
     "dev": "node --env-file-if-exists=.env --import tsx src/index.ts",
     "test": "node --import tsx --test tests/*.test.ts",
     "service:doctor": "node --import tsx src/ops/service.ts doctor",

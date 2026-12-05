@@ -49,6 +49,39 @@ const envSchema = z.object({
   STALL_TIMEOUT_SECONDS: z.string().regex(/^\d+$/).transform(Number).pipe(z.number().int().min(10).max(3600)).default(300),
   STALL_MAX_RETRIES: z.string().regex(/^\d+$/).transform(Number).pipe(z.number().int().min(0).max(10)).default(3),
 });
+const brainEnvSchema = envSchema.pick({
+  DEFAULT_CWD: true, STATE_FILE: true, ALLOWED_CWD_ROOTS: true, AGY_BINARY: true,
+  HISTORY_ARCHIVE_ENABLED: true, AUTO_SEED_SKILL_MANAGER: true,
+}).extend({ ACP_PROXY_SOURCE: z.string().regex(/^[a-zA-Z0-9._-]{1,32}$/).default("paseo") });
+
+export interface BrainConfig {
+  defaultCwd: string; stateFile: string; allowedCwdRoots: string[]; agyBinary: string;
+  historyArchiveEnabled: boolean; autoSeedSkillManager: boolean; proxySource: string;
+}
+export function loadBrainConfig(env: NodeJS.ProcessEnv = process.env, home = homedir(), options: { readOnly?: boolean } = {}): BrainConfig {
+  const parsed = brainEnvSchema.safeParse(env);
+  if (!parsed.success) throw new Error("Invalid brain configuration (values omitted)");
+  const e = parsed.data, stateFile = expandPath(e.STATE_FILE, home), defaultCwd = expandPath(e.DEFAULT_CWD, home);
+  const roots = e.ALLOWED_CWD_ROOTS.trim()
+    ? e.ALLOWED_CWD_ROOTS.split(",").map(p => canonicalPath(expandPath(p.trim(), home))) : [canonicalPath(home)];
+  if (within(canonicalPath(stateFile), canonicalPath(defaultCwd))) throw new UiError(UiErrorCode.CwdContainsState);
+  if (!roots.some(root => within(canonicalPath(defaultCwd), root))) throw new Error("Default cwd is outside allowed roots");
+  if (!options.readOnly) mkdirSync(defaultCwd, { recursive: true, mode: 0o700 });
+  return {
+    defaultCwd: options.readOnly && !existsSync(defaultCwd)
+      ? canonicalPath(defaultCwd) : validateCwd(defaultCwd, roots, stateFile, home),
+    stateFile, allowedCwdRoots: roots, agyBinary: e.AGY_BINARY,
+    historyArchiveEnabled: e.HISTORY_ARCHIVE_ENABLED === "true",
+    autoSeedSkillManager: e.AUTO_SEED_SKILL_MANAGER === "true", proxySource: e.ACP_PROXY_SOURCE,
+  };
+}
+export function sanitizeChildEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const clean = { ...env };
+  delete clean.TELEGRAM_BOT_TOKEN;
+  delete clean.TELEGRAM_ALLOWED_USER_IDS;
+  return clean;
+}
+
 export interface Config {
   cronEnabled: boolean; cronMaxConcurrency: number;
   locale: LocalePreference;

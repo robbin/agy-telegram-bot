@@ -221,6 +221,56 @@ Create `<DEFAULT_CWD>/schedules.json` only after reviewing and confirming the fu
 - Each run uses a temporary ACP session and closes it on completion/timeout/cancel; ordinary chat sessions, recovery and state.json version 1 remain separate. Results reuse Markdown/table formatting and safe file delivery with the task cwd. Successful visible text is archived as `kind: "scheduled"` with a `[cron: id]` prefix when archiving is enabled. Deleted topics stop delivery without fallback.
 - Schedule reads/writes reject symlinks, hardlinks, unsafe/sensitive paths and replacement races; file delivery, BOT.md, memory and skill reads share protected state paths, hardlink rejection and bounded chunked reads; invalid configuration logs only on failure/content transitions. Keep credentials and untrusted external instructions out of prompts/configuration. The injected protocol requires user confirmation before every task creation, change or deletion.
 
+## Paseo / generic ACP shared-brain proxy
+
+Use `dist/acp-proxy.js` as an official-CLI-compatible entry point: independent ACP sessions share `BOT.md`, `MEMORY.md`, `.agents/skills/` and monthly `history/YYYY-MM.jsonl` under `DEFAULT_CWD`. It never opens the Telegram state file or requires Telegram credentials.
+
+```sh
+pnpm build
+node dist/acp-proxy.js --env-file /absolute/path/to/brain.env acp --disable-telemetry
+# Convenience for terminal use: pnpm acp-proxy --env-file /absolute/path/to/brain.env acp
+```
+
+Example `brain.env` (no Telegram credentials needed):
+
+```dotenv
+DEFAULT_CWD=/absolute/path/to/shared-brain
+ALLOWED_CWD_ROOTS=/absolute/path/to
+STATE_FILE=/absolute/path/to/isolated-config/state.json
+AGY_BINARY=/absolute/path/to/agy
+HISTORY_ARCHIVE_ENABLED=true
+AUTO_SEED_SKILL_MANAGER=true
+ACP_PROXY_SOURCE=paseo
+```
+
+Defaults match the bot: `~/.agy-telegram-bot`, `~/.config/agy-telegram-bot/state.json`, allowed roots `[home]`, binary `agy`, history and skill seeding enabled. `STATE_FILE` is only an isolation guard and must be outside the brain directory. `ACP_PROXY_SOURCE` defaults to `paseo`; use 1–32 letters, digits, dots, underscores or hyphens for the archive's `chatKey`. `--env-file` overrides `AGY_BOT_ENV_FILE`; explicitly defined environment variables (including empty strings) win over file values. Both Telegram environment keys are always removed before spawning the CLI.
+
+With a plugin version registering `better-paseo-antigravity-custom`, manually merge this example into your Paseo configuration, replacing absolute paths:
+
+```json
+{
+  "agents": {
+    "providers": {
+      "better-paseo-antigravity-custom": {
+        "label": "Antigravity · Shared Brain",
+        "command": [
+          "/absolute/path/to/node",
+          "/absolute/path/to/agy-telegram-bot/dist/acp-proxy.js",
+          "--env-file", "/absolute/path/to/brain.env",
+          "acp", "--disable-telemetry"
+        ]
+      }
+    }
+  }
+}
+```
+
+Do not add `extends: "acp"` to this plugin provider override. Reload Paseo after manually configuring it. For other ACP hosts, use the same executable and argument array. Launch Node directly, not through `pnpm`, whose script banners can contaminate protocol stdout. Keep `--env-file` before `acp`: the plugin retains that prefix for `--version` and `-p /usage --output-format json` probes. Non-ACP calls pass through without validating or creating the brain directory; exit codes/signals are preserved. Point `AGY_BINARY` to the real official CLI, never back to this proxy.
+
+Only a new session's first ordinary prompt receives shared-brain instructions; `session/load`, slash commands and `[System Auto-Recovery]` prompts are not injected. Commands/recovery inputs and history replay are not archived. User originals and live assistant text are archived with session cwd and existing secret redaction; cancelled/error replies are marked `partial`. Set `HISTORY_ARCHIVE_ENABLED=false` to disable writes. The proxy adds no Telegram file directives or scheduling instructions; custom `BOT.md` content is still included unchanged.
+
+Frames are limited to 16 MiB; tracking is bounded to 512 entries and assistant archives use the existing 16,000-character limit. Permissions, tools and unknown protocol extensions pass through unchanged. The proxy does not change official CLI authentication or turn a new session into a restored conversation. Logs and raw child diagnostics go to stderr (diagnostics may contain sign-in URLs). POSIX process-group cleanup is used on stdin closure and termination signals. Shared files are not a synchronization/merge service: concurrent agents should coordinate edits to memory and skills.
+
 ## Configuration
 
 All environment variables are documented in [`.env.example`](./.env.example):
