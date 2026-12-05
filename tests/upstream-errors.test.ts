@@ -61,7 +61,7 @@ for (const locale of ["en", "zh"] as Locale[]) for (const [hint, kind, key] of [
 });
 for (const locale of ["en", "zh"] as const) test("real Telegram event path renders numeric recovery notices: " + locale, async t => {
   const h = mockTelegram(t); h.manager.setLocale("1", locale);
-  for (const code of ["stallCancelOnly", "stallExhausted", "stallNoProgress", "stallRecovering", "stallContinuing", "stallAborted"] as const) {
+  for (const code of ["stallCancelOnly", "stallExhausted", "stallRecovering", "stallContinuing", "stallAborted"] as const) {
     const values = { seconds: 300, attempt: 2, max: 3 };
     h.manager["emit"]({ kind: "notice", chatKey: "1", code, values });
     await until(() => h.calls.some(c => c.method === "sendMessage" && c.payload.text === text(locale, code, values)));

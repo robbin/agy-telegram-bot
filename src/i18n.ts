@@ -17,7 +17,7 @@ export class UiError extends Error {
 }
 export type AttachmentErrorCode = "attachmentTooLarge" | "attachmentDownloadFailed";
 export type NoticeCode = "quietNotice" | "quietRecoveryNotice" | "authNotice" | "cancelTimeoutNotice" | "resetNotice" | "answerLength" |
-  "stallCancelOnly" | "stallExhausted" | "stallNoProgress" | "stallRecovering" | "stallContinuing" | "stallAborted";
+  "stallCancelOnly" | "stallExhausted" | "stallRecovering" | "stallContinuing" | "stallAborted";
 export type CardStatus = { code: "reset" | "ended" | "cancelled" | "closed" | "submitted" | "textSubmitted" | "questionCancelled" }
   | { code: "selected"; value: string };
 
@@ -170,7 +170,6 @@ const en = {
   failedRateLimited: "Task interrupted: upstream model service rate limited (429). Try again later or use /model to switch models; partial output preserved.",
   stallCancelOnly: "Upstream stream silent for over {seconds}s. Automatically canceling only; automatic continuation is disabled. Check the current state before continuing manually.",
   stallExhausted: "Maximum automatic continuations reached ({attempt}/{max}). Automatically canceling and stopping. Check the current state before continuing manually.",
-  stallNoProgress: "No substantive progress after the last automatic continuation ({attempt}/{max}). Automatically canceling and stopping without another retry.",
   stallRecovering: "Upstream stream silent for over {seconds}s. Automatically canceling and preparing continuation {attempt}/{max} after clean cancellation.",
   stallContinuing: "Starting deduplicated automatic continuation {attempt}/{max}; completed actions must not be repeated.",
   stallAborted: "Auto-recovery did not meet safe continuation conditions and was aborted. Check the current state and continue manually.",
@@ -319,7 +318,6 @@ const zh: Record<MessageKey, string> = {
   failedRateLimited: "任务中断：上游模型服务限流（429）。可稍后重试或用 /model 切换模型；已保留部分输出。",
   stallCancelOnly: "上游流已静默超过 {seconds} 秒，正在自动取消；未启用自动续接。请核对当前状态后手动继续。",
   stallExhausted: "已达最大自动续接次数（{attempt}/{max}），正在自动取消并停止。请核对当前状态后手动继续。",
-  stallNoProgress: "上次自动续接后无实质进展（{attempt}/{max}），正在自动取消并停止，不再重试。",
   stallRecovering: "上游流已静默超过 {seconds} 秒，正在自动取消，干净取消后准备第 {attempt}/{max} 次续接。",
   stallContinuing: "正在开始第 {attempt}/{max} 次去重自动续接，不得重复已完成的操作。",
   stallAborted: "未满足安全续接条件，自动恢复已中止。请核对当前状态后手动继续。",

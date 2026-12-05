@@ -6,7 +6,7 @@ export interface RecoveryOptions {
   stallRecoveryEnabled?: boolean; stallTimeoutMs?: number; stallMaxRetries?: number; stallBackoffBaseMs?: number;
 }
 interface Chain {
-  sessionId: string; turnId: string; attempts: number; progressSeen: boolean;
+  sessionId: string; turnId: string; attempts: number;
   waitingCancel: boolean; continueAfterCancel: boolean; timer?: ReturnType<typeof setTimeout>;
 }
 interface Ports {
@@ -55,12 +55,10 @@ export class Recovery {
     let chain = this.chains.get(chatKey);
     if (chain && (chain.turnId !== turn.turnId || chain.waitingCancel || chain.timer)) return;
     if (!chain) {
-      chain = { sessionId, turnId: turn.turnId, attempts: 0, progressSeen: false, waitingCancel: false, continueAfterCancel: false };
+      chain = { sessionId, turnId: turn.turnId, attempts: 0, waitingCancel: false, continueAfterCancel: false };
       this.chains.set(chatKey, chain);
     }
-    chain.progressSeen ||= turn.substantiveProgress;
-    const code = this.max === 0 ? "stallCancelOnly" : chain.attempts >= this.max ? "stallExhausted" :
-      chain.attempts > 0 && !chain.progressSeen ? "stallNoProgress" : "stallRecovering";
+    const code = this.max === 0 ? "stallCancelOnly" : chain.attempts >= this.max ? "stallExhausted" : "stallRecovering";
     chain.waitingCancel = true;
     chain.continueAfterCancel = code === "stallRecovering";
     log("stall_detected", { attempt: chain.attempts });
@@ -92,7 +90,7 @@ export class Recovery {
         this.invalidate(chatKey, chain.sessionId, true); return;
       }
       chain.attempts = nextAttempt; // Consume before admission, never refund.
-      chain.progressSeen = false; chain.waitingCancel = false;
+      chain.waitingCancel = false;
       log("stall_recovery", { attempt: chain.attempts });
       this.notice(chatKey, "stallContinuing", chain.attempts);
       if (!this.current(chatKey, chain)) return;

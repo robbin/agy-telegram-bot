@@ -142,16 +142,20 @@ test("silence -> clean cancel -> backoff -> deduplicated continuation -> complet
     assert.ok(prompts[1]!.includes(phrase));
   assert.equal(h.chains().size, 0);
 });
-test("thoughts and whitespace after first continuation trip zero-progress circuit breaker", async t => {
-  const h = harness(t, { mode: "recovery-no-progress" });
+test("thoughts and whitespace without substantive progress still retry until maxRetries exhausted", async t => {
+  const h = harness(t, { mode: "recovery-no-progress", stallMaxRetries: 2 });
   await h.manager.prompt("1", "hold");
   await until(() => h.manager.snapshot("1").turn?.substantiveProgress);
   h.tick();
-  await until(() => h.manager.snapshot("1").turn?.thoughtChars);
-  assert.equal(h.manager.snapshot("1").turn?.substantiveProgress, false);
-  h.tick(); await until(() => h.ends().length === 2);
-  assert.ok(h.notices().some(e => e.code === "stallNoProgress"));
-  assert.equal(h.prompts().length, 2); assert.equal(h.chains().size, 0);
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    await until(() => h.prompts().length === attempt + 1 && (h.manager.snapshot("1").turn?.thoughtChars ?? 0) > 0);
+    assert.equal(h.manager.snapshot("1").turn?.substantiveProgress, false);
+    h.tick();
+    await until(() => h.ends().length === attempt + 1);
+  }
+  assert.equal(h.prompts().length, 3); assert.equal(h.chains().size, 0);
+  assert.ok(h.notices().some(e => e.code === "stallExhausted" && e.values?.attempt === 2));
+  assert.deepEqual(h.notices().filter(e => e.code === "stallContinuing").map(e => e.values?.attempt), [1, 2]);
 });
 for (const mode of ["recovery-text", "recovery-tool"]) test("substantive progress allows retries until exhausted: " + mode, async t => {
   const h = harness(t, { mode, stallMaxRetries: 2 });
@@ -349,14 +353,14 @@ function unit(t: TestContext, options: RecoveryOptions = {}) {
   };
   return { recovery, notices, stall, settle, starts: () => starts, cancels: () => cancels, block: () => { safe = false; } };
 }
-test("exact exponential backoff defaults 2s, 4s, 8s; attempts never refund", t => {
+test("exact exponential backoff defaults 2s, 4s, 8s even without substantive progress; attempts never refund", t => {
   const h = unit(t);
   for (const delay of [2000, 4000, 8000]) {
-    h.stall(); h.settle(); const before = h.starts();
+    h.stall(false); h.settle(); const before = h.starts();
     t.mock.timers.tick(delay - 1); assert.equal(h.starts(), before);
     t.mock.timers.tick(1); assert.equal(h.starts(), before + 1);
   }
-  h.stall(); h.settle(); t.mock.timers.tick(60_000);
+  h.stall(false); h.settle(); t.mock.timers.tick(60_000);
   assert.equal(h.starts(), 3); assert.ok(h.notices.includes("stallExhausted"));
 });
 test("backoff caps at 60 seconds", t => {
