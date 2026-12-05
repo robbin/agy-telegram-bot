@@ -44,7 +44,7 @@ export interface InboundBatch {
 }
 export interface AvailableCommand { name: string; description?: string }
 const RESERVED_COMMANDS = new Set([
-  "help", "new", "cancel", "cwd", "status", "model", "effort", "mode", "sessions", "resume", "usage", "send", "commands", "topic", "memory", "history",
+  "help", "new", "cancel", "cwd", "status", "model", "effort", "mode", "sessions", "resume", "usage", "send", "commands", "topic", "memory", "history", "skills",
 ]);
 interface Runtime {
   state: ChatState; loaded: boolean; options: AcpConfigOption[]; version: number; tracker: TurnTracker;
@@ -366,7 +366,8 @@ export class SessionManager {
       !(typeof content === "string" && /^\/compact(?:\s|$)/i.test(content));
     if (inject) {
       const { text, customSkipped, memorySkipped, memoryTruncated } = buildSessionInstructions({ defaultCwd: this.config.defaultCwd,
-        allowedRoots: this.config.allowedCwdRoots, stateFile: this.config.stateFile });
+        allowedRoots: this.config.allowedCwdRoots, stateFile: this.config.stateFile,
+        sessionCwd: r.state.activeSessionCwd ?? r.state.defaultCwd });
       if (customSkipped) log("bot_instructions_skipped");
       if (memorySkipped) log("memory_skipped");
       if (memoryTruncated) log("memory_truncated");

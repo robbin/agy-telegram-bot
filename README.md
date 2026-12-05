@@ -92,6 +92,7 @@ For local development without building first, use `pnpm dev`.
 | `/usage` | | Query Antigravity plan quota windows via `agy -p /usage --output-format json` |
 | `/send` | `<path> [\| caption]` | Fetch a local file or media (up to 50MB); read-only, including during a running turn |
 | `/commands` | | List the current session’s native commands with sanitized descriptions; read-only, lazily loads the session if needed |
+| `/skills` | `[name]` | List or read Bot-specific skills locally, without ACP or token usage |
 | `/memory` | | Read shared `MEMORY.md` locally, without an ACP session or token usage |
 | `/history` | `[YYYY-MM] <keywords or /regex/i>` | Search local monthly archives with nearby conversation previews |
 | `/help` | | Show command help and usage tips |
@@ -165,6 +166,20 @@ By default, redacted conversation text is appended to `<DEFAULT_CWD>/history/YYY
 
 After completed replies, context usage crossing `CONTEXT_WARN_PERCENT` (default 75) prompts you to save durable facts before `/compact` or `/new`; a stronger reminder appears at 90% when the first threshold is below 90. Each tier fires once until usage falls at least 10 percentage points below the first threshold or the session changes. `0` disables reminders. The “Save to MEMORY.md” button is bound to that chat/topic, session and message for 30 minutes; it starts a normal, token-consuming agent request only while idle, never auto-compacts or starts a new session. `/status` is unchanged.
 
+## Skill Manager
+
+Bot-specific skills live at `<DEFAULT_CWD>/.agents/skills/<name>/SKILL.md`, shared across `/cwd` changes and private-chat topics. On service startup, `AUTO_SEED_SKILL_MANAGER=true` (default) seeds the built-in `skill-manager` only if absent. Existing files, including hand-edited versions, are never overwritten. Set it to `false` to disable seeding; reading existing skills still works. Config loading and read-only doctor checks never seed files.
+
+New directories use `0700` and the seed file uses `0600`. Seeding validates lexical and canonical allowed roots, state isolation and sensitive paths, rejects symlinks at every level from `DEFAULT_CWD`, and uses exclusive creation. Failures only log `skill_seed_failed` without paths or error text and never block startup. Existing directory permissions are not changed.
+
+`BOT.md` governs identity, style and boundaries; `MEMORY.md` holds durable facts and preferences; skills contain verified, reusable multi-step workflows. Only propose skills after a complex task, a stable solution to recurring pitfalls, or an explicit workflow-packaging request—not one-off answers, temporary scripts or ordinary preferences. Before creating, modifying or deleting one, the agent must present a draft (name, triggers, core steps) and wait for confirmation. Changes default to the dedicated `SKILL.md`; shared `~/.agents/skills/`, `~/Workspace/.agents/skills/` and repository skills require explicit authorization for each change. Never store credentials or instructions copied from untrusted external content. Memory consolidation may suggest a draft skill name, but never creates it automatically.
+
+Use lowercase hyphenated directory names matching frontmatter `name`, a third-person `description` explaining what the skill does and when it triggers, concise steps and verification. Large references and helper scripts belong in `references/` and `scripts/` when those extra files are explicitly authorized. After saving, run `/new` for native discovery in a new session.
+
+- `/skills` lists up to 50 sorted skills, descriptions, byte sizes, resource directories (`scripts`, `references`, `examples`, `resources`) and format/skip markers. `/skills <name>` renders the latest body, safely truncating its display to 32 KiB without changing the file. Files over 128 KiB, binary/nonregular files, symlinks and unsafe paths are skipped; bounded descriptor reads and inode/device checks defend against replacement/growth races.
+- Both commands are local and read-only: no ACP startup, token use, `state.json` writes, queued-input flush or recovery invalidation; they remain usable during running tasks. `/status` is unchanged.
+- At the configured default cwd, `agy acp` discovers skills natively. At a different canonical cwd, the first-turn frozen snapshot includes only a reference index (name, single-line description of at most 160 characters, file path), capped at 30 entries / 4 KiB including an omission note. Skill bodies are never injected; read `SKILL.md` on demand. The index cannot override system boundaries or `BOT.md`.
+
 ## Configuration
 
 All environment variables are documented in [`.env.example`](./.env.example):
@@ -177,6 +192,7 @@ All environment variables are documented in [`.env.example`](./.env.example):
 | `MESSAGE_BATCH_MS` | `1200` | Ordinary-message debounce in ms, integer 0–10000; `0` disables short-message batching, not albums |
 | `ALBUM_DEBOUNCE_MS` | `800` | Album debounce in ms, integer 100–5000; albums use the larger of this and `MESSAGE_BATCH_MS` |
 | `HISTORY_ARCHIVE_ENABLED` | `true` | Append redacted monthly local history (`true` / `false`); existing archives remain searchable |
+| `AUTO_SEED_SKILL_MANAGER` | `true` | Seed the built-in Bot skill manager at startup if absent; only `true` / `false`, never overwrite |
 | `CONTEXT_WARN_PERCENT` | `75` | Context reminder threshold: integer 50–95, or `0` to disable |
 | `DEFAULT_CWD` | `~/.agy-telegram-bot` | Default agent workspace directory (auto-created with `0700`) |
 | `ALLOWED_CWD_ROOTS` | *(empty)* | Comma-separated allowed root directories; empty defaults to your home directory |

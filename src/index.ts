@@ -3,6 +3,7 @@ import { promisify } from "node:util";
 import { pathToFileURL } from "node:url";
 import { loadConfig } from "./config.js";
 import { log } from "./logger.js";
+import { seedSkillManager } from "./bridge/skills.js";
 import { StdioTransport } from "./acp/transport.js";
 import { RpcAcpClient } from "./acp/client.js";
 import { StateStore } from "./bridge/state-store.js";
@@ -29,6 +30,8 @@ export async function main(): Promise<void> {
   if (Number(process.versions.node.split(".")[0]) < 24) throw new Error("需要 Node.js >= 24");
   const config = loadConfig();
   const version = await checkAgyVersion(config.agyBinary);
+  seedSkillManager({ defaultCwd: config.defaultCwd, allowedRoots: config.allowedCwdRoots,
+    stateFile: config.stateFile, autoSeedSkillManager: config.autoSeedSkillManager });
   const store = new StateStore(config.stateFile);
   const client = new RpcAcpClient(() => new StdioTransport({
     binary: config.agyBinary,

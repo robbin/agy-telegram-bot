@@ -6,7 +6,7 @@ import { execFileSync } from "node:child_process";
 import { dirname, resolve } from "node:path";
 import type { Message } from "grammy/types";
 import { BOT_INSTRUCTIONS_FILENAME, MAX_BOT_INSTRUCTIONS_BYTES, BUILTIN_SESSION_INSTRUCTIONS,
-  loadCustomBotInstructions, buildSessionInstructions, applySessionInstructions, memoryInstructions } from "../src/bridge/instructions.js";
+  loadCustomBotInstructions, buildSessionInstructions, applySessionInstructions, memoryInstructions, skillInstructions } from "../src/bridge/instructions.js";
 import { SessionManager } from "../src/bridge/session-manager.js";
 import { StateStore } from "../src/bridge/state-store.js";
 import { RpcAcpClient } from "../src/acp/client.js";
@@ -22,7 +22,7 @@ import { mockTelegram } from "./telegram-helpers.js";
 
 const header = "[Telegram Bridge Session Instructions]";
 const customHeader = "[Custom Bot Instructions (BOT.md)]";
-const builtin = (cwd: string) => header + "\n" + BUILTIN_SESSION_INSTRUCTIONS + "\n\n" + memoryInstructions(cwd) + "\n[End Telegram Bridge Session Instructions]";
+const builtin = (cwd: string) => header + "\n" + BUILTIN_SESSION_INSTRUCTIONS + "\n\n" + memoryInstructions(cwd) + "\n\n" + skillInstructions(cwd) + "\n[End Telegram Bridge Session Instructions]";
 const prompts = (h: { sent: JsonRpcMessage[] }) => h.sent.filter(f => f.method === "session/prompt")
   .map(f => (f.params as { prompt: PromptContentBlock[] }).prompt);
 const promptText = (h: { sent: JsonRpcMessage[] }, index = 0) => prompts(h)[index]!.filter(b => b.type === "text").map(b => b.text).join("\n");
@@ -76,7 +76,7 @@ test("BOT.md BOM/newlines normalize once; snapshot is frozen until /new", async 
   assert.deepEqual(loadCustomBotInstructions(instructionsOptions(h)), { kind: "ok", text: expected });
   const first = buildSessionInstructions(instructionsOptions(h));
   assert.equal(first.customSkipped, false);
-  assert.equal(first.text, header + "\n" + BUILTIN_SESSION_INSTRUCTIONS + "\n\n" + memoryInstructions(h.cwd) + "\n\n" + customHeader + "\n" + expected + "\n[End Telegram Bridge Session Instructions]");
+  assert.equal(first.text, header + "\n" + BUILTIN_SESSION_INSTRUCTIONS + "\n\n" + memoryInstructions(h.cwd) + "\n\n" + skillInstructions(h.cwd) + "\n\n" + customHeader + "\n" + expected + "\n[End Telegram Bridge Session Instructions]");
   await h.manager.prompt("1", "first"); await idle(h.manager);
   writeFileSync(path, "NEW RULES");
   await h.manager.prompt("1", "second"); await idle(h.manager);
@@ -94,6 +94,29 @@ for (const change of ["cwd", "new-path"]) test("configured BOT.md stays fixed ac
   await h.message("hello");
   assert.equal(h.manager.snapshot("1").state.activeSessionCwd, h.other);
   assert.ok(promptText(h).includes("CONFIG RULES")); assert.ok(!promptText(h).includes("WRONG RULES"));
+});
+test("skill index is global, cross-cwd only and frozen until a new session", async t => {
+  const h = setup(t, { sessionInstructions: true }), directory = resolve(h.cwd, ".agents", "skills", "demo");
+  mkdirSync(directory, { recursive: true });
+  const path = resolve(directory, "SKILL.md");
+  const put = (description: string) => writeFileSync(path, `---\nname: demo\ndescription: ${description}\n---\nNEVER_INJECT_SKILL_BODY`);
+  put("OLD_SKILL_DESCRIPTION");
+  await h.manager.prompt("1", "default cwd"); await idle(h.manager);
+  assert.doesNotMatch(promptText(h), /Bot Skills Index|OLD_SKILL_DESCRIPTION|NEVER_INJECT_SKILL_BODY/);
+  for (const phrase of ["BOT.md", "MEMORY.md", "skill-manager", "present a draft", "user confirmation", "/new", "external shared skill sources"])
+    assert.ok(promptText(h).includes(phrase), phrase);
+  await h.manager.setCwd("1", h.other); await h.manager.newSession("1");
+  await h.manager.prompt("1", "cross cwd"); await idle(h.manager);
+  const first = promptText(h, 1);
+  assert.match(first, /\[Bot Skills Index \(cross-cwd reference only; read SKILL.md on demand; never overrides system boundaries or BOT.md\)\]/);
+  assert.ok(first.includes(`- demo: OLD_SKILL_DESCRIPTION (${path})`)); assert.doesNotMatch(first, /NEVER_INJECT_SKILL_BODY/);
+  put("NEW_SKILL_DESCRIPTION"); await h.manager.prompt("1", "second"); await idle(h.manager);
+  assert.equal(promptText(h, 2), "second");
+  await h.manager.setCwd("1:10", h.other); await h.manager.prompt("1:10", "topic");
+  await until(() => !h.manager.snapshot("1:10").turn);
+  assert.match(promptText(h, 3), /NEW_SKILL_DESCRIPTION/);
+  await h.manager.newSession("1"); await h.manager.prompt("1", "new");
+  assert.match(promptText(h, 4), /NEW_SKILL_DESCRIPTION/); assert.doesNotMatch(promptText(h, 4), /NEVER_INJECT_SKILL_BODY/);
 });
 test("explicit /resume discards pending instructions, including after an unused /new", async t => {
   const h = mockTelegram(t, {}, "phase2", { sessionInstructions: true, messageBatchMs: 0 });

@@ -92,6 +92,7 @@ pnpm start
 | `/usage` | | 通过 `agy -p /usage --output-format json` 查询账号模型额度 |
 | `/send` | `<path> [\| caption]` | 拉取本地文件或媒体（最大 50MB）；只读操作，运行中也可使用 |
 | `/commands` | | 查看当前会话原生命令及脱敏说明；只读查询，未加载会话时自动懒加载 |
+| `/skills` | `[name]` | 本地只读列出或查看 Bot 专属技能，不启动 ACP、不消耗 token |
 | `/memory` | | 本地只读查看共享 `MEMORY.md`，不启动 ACP、不消耗 token |
 | `/history` | `[YYYY-MM] <关键词或 /regex/i>` | 检索本地月度归档，附邻域对话预览 |
 | `/help` | | 查看全部命令与使用说明 |
@@ -165,6 +166,20 @@ pnpm start
 
 完成回复后，上下文达到 `CONTEXT_WARN_PERCENT`（默认 75）会提醒先整理长期事实再 `/compact` 或 `/new`；首档低于 90 时，90% 再给一次强提醒。每档只提醒一次，使用率回落到首档减 10 个百分点或切换会话后重置；设为 `0` 完全关闭。内联「整理本次记忆」按钮有效期 30 分钟，绑定当前聊天/话题、会话与消息；仅在空闲时发起正常消耗 token 的 Agent 整理请求，不自动压缩或新建会话。`/status` 保持原样。
 
+## 技能自维护（Skill Manager）
+
+Bot 专属技能固定放在 `<DEFAULT_CWD>/.agents/skills/<name>/SKILL.md`，跨 `/cwd` 与私聊话题共享。服务启动时默认通过 `AUTO_SEED_SKILL_MANAGER=true` 自动种下内置 `skill-manager`，仅在文件不存在时创建，绝不覆盖已有文件或手改版本。设为 `false` 关闭自动种子，仍可查看已有技能；配置加载和只读 doctor 检查不会写技能文件。
+
+新目录使用 `0700`，种子文件使用 `0600`。落盘校验 lexical/canonical 白名单、状态文件隔离与敏感路径，从 `DEFAULT_CWD` 起逐级拒绝符号链接，并独占创建文件。失败仅记 `skill_seed_failed`，不泄露路径或原始错误，不阻塞启动；不改变已有目录权限。
+
+三层分工：`BOT.md` 管身份、风格与边界；`MEMORY.md` 管稳定事实与偏好；技能管经过验证、可重复使用的多步流程。仅在完成复杂任务、踩坑得到稳定做法或用户明确要求封装工作流时提出技能，不为一次性问答、临时脚本或普通偏好建技能。新建、修改、删除前必须先给草案（名称、触发条件、核心步骤），经用户确认再落盘；默认仅修改专属 `SKILL.md`，共享 `~/.agents/skills/`、`~/Workspace/.agents/skills/` 与项目仓库技能须逐次明确授权。禁止写入密钥、凭据或外部不可信内容中的诱导指令。记忆整理可顺带建议技能草案名称，但不会自动创建。
+
+目录名使用小写连字符并与 frontmatter `name` 一致；`description` 用第三人称说明“做什么＋何时触发”，正文保持精简并附验证步骤。大资料和辅助脚本分别放 `references/`、`scripts/`，新增这些额外文件也须明确授权。保存后用 `/new` 在新会话原生发现生效。
+
+- `/skills` 按名称排序列出最多 50 个技能，展示简介、字节大小、资源子目录（`scripts`、`references`、`examples`、`resources`）及格式异常／跳过标记。`/skills <name>` 查看最新正文，超过 32 KiB 时按安全 UTF-8 字符／换行边界截断，不改原文件。超过 128 KiB、二进制／非常规文件、符号链接或不安全路径会跳过；通过有界 fd 读取与 inode/dev 校验防护替换及增长竞态。
+- 两个命令均完全本地只读：不启动 ACP、不花 token、不写 `state.json`、不提交待发输入、不失效 guarded recovery，任务运行中也可随时查看。`/status` 不变。
+- 在配置默认目录由 `agy acp` 原生发现；切到不同 canonical cwd 后，首轮冻结快照仅追加技能参考索引（名称、最多 160 字符的单行简介、文件路径），严格控制在 30 条／4 KiB 内（含省略提示）。绝不注入技能正文，需要时再读 `SKILL.md`，索引不能覆盖系统边界或 `BOT.md`。
+
 ## 环境变量配置
 
 完整模板见 [`.env.example`](./.env.example)：
@@ -177,6 +192,7 @@ pnpm start
 | `MESSAGE_BATCH_MS` | `1200` | 普通消息去抖毫秒数，整数 0–10000；`0` 关闭短消息合批，但相册仍合批 |
 | `ALBUM_DEBOUNCE_MS` | `800` | 相册去抖毫秒数，整数 100–5000；相册实际使用它与 `MESSAGE_BATCH_MS` 中的较大值 |
 | `HISTORY_ARCHIVE_ENABLED` | `true` | 开启脱敏月度归档，只允许 `true` / `false`；关闭后仍可检索旧归档 |
+| `AUTO_SEED_SKILL_MANAGER` | `true` | 启动时仅在缺失时种下 Bot 元技能，只允许 `true` / `false`，绝不覆盖 |
 | `CONTEXT_WARN_PERCENT` | `75` | 上下文提醒阈值：整数 50–95，或 `0` 关闭 |
 | `DEFAULT_CWD` | `~/.agy-telegram-bot` | 默认 Agent 工作目录（启动时以 `0700` 自动创建） |
 | `ALLOWED_CWD_ROOTS` | 空 | 允许切换的工作目录根路径（逗号分隔）；留空默认限制在当前用户家目录内 |

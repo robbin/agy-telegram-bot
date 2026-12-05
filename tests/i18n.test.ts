@@ -66,8 +66,8 @@ test("dictionaries cover all keys, matching placeholders and all structured erro
     }
     assert.equal(formatUiError("https://secret.invalid/token" as UiErrorCode, locale), text(locale, "genericError"));
     assert.ok(text(locale, "genericError").includes(locale === "zh" ? "请在宿主机终端运行 agy 或 agy acp --login" : 'run "agy" or "agy acp --login" in your host terminal'));
-    assert.equal(commands(locale).length, 17);
-    for (const name of ["memory", "history"]) assert.ok(commands(locale).some(c => c.command === name));
+    assert.equal(commands(locale).length, 18);
+    for (const name of ["memory", "history", "skills"]) assert.ok(commands(locale).some(c => c.command === name));
     assert.ok(commands(locale).some(c => c.command === "commands"));
     for (const key of ["nativeCommandsTitle", "nativeCommandsEmpty", "agentProgress", "moreToolsProgress", "lastFinishedProgress",
       "agentsSummary", "completedToolsSummary", "failedToolsSummary", "cancelledToolsSummary", "elapsedProgress"] as const)
@@ -84,9 +84,9 @@ test("memory consolidation prompts retain constraints, safely quote paths and ne
     for (const value of ["16 KiB", "/compact", "/new"]) assert.ok(prompt.includes(value));
     if (locale === "en") {
       assertEnglish(prompt);
-      for (const value of ["durable facts", "preferences", "key decisions", "outdated", "secrets", "logs", "untrusted", "do not run either automatically"])
+      for (const value of ["durable facts", "preferences", "key decisions", "outdated", "secrets", "logs", "untrusted", "do not run either automatically", "draft skill name", "do not create a skill", "user confirmation"])
         assert.ok(prompt.includes(value), value);
-    } else for (const value of ["长期事实", "偏好", "关键决策", "过期", "密钥", "日志", "不可信", "不要自动执行"])
+    } else for (const value of ["长期事实", "偏好", "关键决策", "过期", "密钥", "日志", "不可信", "不要自动执行", "技能草案名称", "不要自动创建技能", "用户确认"])
       assert.ok(prompt.includes(value), value);
   }
 });

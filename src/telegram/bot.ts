@@ -3,6 +3,7 @@ import { basename, resolve } from "node:path";
 import { randomBytes } from "node:crypto";
 import { loadLongTermMemory, MEMORY_FILENAME, MAX_MEMORY_BYTES } from "../bridge/memory.js";
 import { searchHistory } from "../bridge/history.js";
+import { listBotSkills, readBotSkill, skillDescription } from "../bridge/skills.js";
 import { chatKeyFromContext, encodeChatKey, isThreadNotFoundError, isServiceMessage, parseChatKey, sanitizeTopicName, threadOption } from "./topics.js";
 import type { Config } from "../config.js";
 import type { SessionInfo } from "../acp/types.js";
@@ -33,7 +34,8 @@ const MEMORY_TTL = 30 * 60 * 1000;
 interface MemoryAction { chatKey: string; sessionId: string; messageId: number; text: string; expires: number }
 class DeletedTopicError extends Error {}
 export interface BotServices { fetch?: typeof globalThis.fetch; queryUsage?: typeof queryUsage;
-  loadLongTermMemory?: typeof loadLongTermMemory; searchHistory?: typeof searchHistory }
+  loadLongTermMemory?: typeof loadLongTermMemory; searchHistory?: typeof searchHistory;
+  listBotSkills?: typeof listBotSkills; readBotSkill?: typeof readBotSkill }
 export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> & Partial<Pick<Config, "agyBinary" | "locale" | "messageBatchMs" | "albumDebounceMs">>, manager: SessionManager,
   backend: () => { version: string; pid?: number; connected: boolean }, services: BotServices = {}) {
   const bot = new Bot(config.token);
@@ -250,7 +252,7 @@ export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> &
     const deleting = (!ctx.message || !hasForwardOrigin(ctx.message)) && ctx.hasCommand("topic") &&
       /^delete(?:\s|$)/i.test(argument(ctx));
     await safe(async () => {
-      const localRead = !hasForwardOrigin(ctx.message ?? {}) && (ctx.hasCommand("memory") || ctx.hasCommand("history"));
+      const localRead = !hasForwardOrigin(ctx.message ?? {}) && (ctx.hasCommand("memory") || ctx.hasCommand("history") || ctx.hasCommand("skills"));
       if (!deleting && !localRead) manager.setLocale(key(ctx), resolveLocale(ctx.from?.language_code, config.locale ?? "auto", manager.locale(key(ctx))));
       // Forwarded slash text bypasses registered commands, even when Telegram supplies command entities.
       if (ctx.message?.text && hasForwardOrigin(ctx.message)) await receiveText(ctx);
@@ -395,6 +397,30 @@ export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> &
         id + st("separator") + (s.options.find(o => o.id === id)?.currentValue ?? missing)).join("\n") });
   };
   bot.command("help", safe(ctx => reply(ctx, help(manager.locale(key(ctx))))));
+  bot.command("skills", safe(async ctx => {
+    // Entirely local and read-only, even during a running turn or pending recovery.
+    const name = argument(ctx), options = manager.memoryOptions();
+    if (!name) {
+      const result = await (services.listBotSkills ?? listBotSkills)(options);
+      const entries = result.skills.map(skill => {
+        const flags = [skill.invalidFrontmatter ? ct(ctx, "skillsInvalidFrontmatter") : "",
+          skill.nameMismatch ? ct(ctx, "skillsNameMismatch") : "", skill.skipped ? ct(ctx, "skillsSkipped") : ""].filter(Boolean);
+        return ct(ctx, "skillsHeader", { name: skill.name, bytes: skill.bytes, subdirs: skill.subdirs.join(", ") || ct(ctx, "none") }) +
+          "\n" + (skillDescription(skill.description) || ct(ctx, "skillsNoDescription")) + (flags.length ? "\n[" + flags.join("; ") + "]" : "");
+      });
+      await reply(ctx, [ct(ctx, entries.length ? "skillsTitle" : "skillsEmpty"), ...entries,
+        ...(result.truncatedList ? [ct(ctx, "skillsListTruncated")] : []), ct(ctx, "skillsHint")].join("\n\n"));
+      return;
+    }
+    const result = await (services.readBotSkill ?? readBotSkill)(options, name);
+    if (result.kind !== "ok") {
+      await reply(ctx, ct(ctx, result.kind === "invalid-name" ? "skillInvalidName" : result.kind === "missing" ? "skillMissing" : "skillSkipped")); return;
+    }
+    await reply(ctx, ct(ctx, "skillsHeader", { name: result.name, bytes: result.bytes, subdirs: result.subdirs.join(", ") || ct(ctx, "none") }) +
+      (result.truncated ? "\n" + ct(ctx, "skillTruncated") : ""));
+    for (const chunk of splitText(renderTables(result.text || ct(ctx, "skillEmpty"))))
+      await sendFormatted(chunk, (body, mode) => sendText(key(ctx), body, { parse_mode: mode }));
+  }));
   bot.command("memory", safe(async ctx => {
     // Read-only: do not flush pending input, acquire ACP sessions or invalidate recovery.
     const result = await (services.loadLongTermMemory ?? loadLongTermMemory)(manager.memoryOptions());
