@@ -13,7 +13,7 @@ import { log, redact } from "../logger.js";
 import { ProgressRenderer } from "./progress-renderer.js";
 import { OutboundFileError, extractOutboundFiles, parseOutboundRequest, safeOutboundFilename, type OutboundFileRequest, type OutboundFileErrorCode } from "../bridge/outbound-files.js";
 import { sendOutboundFile } from "./outbound.js";
-import { abortable, checkAbort, telegramRetry as retry, sendFormatted as formatted, splitText, renderTables, formatContextUsage } from "./formatter.js";
+import { bridgeAbortSignal, type AbortSignalLike, abortable, checkAbort, telegramRetry as retry, sendFormatted as formatted, splitText, renderTables, formatContextUsage } from "./formatter.js";
 import { queryUsage, formatUsageResult, type UsageResult } from "../acp/usage.js";
 import { AttachmentError, downloadAttachment, imagePrompt, IMAGE_MIME_TYPES, MAX_INLINE_IMAGE_BYTES, type AttachmentSource } from "./attachments.js";
 import { InboundBatcher, type InboundEntry } from "./inbound-batcher.js";
@@ -66,22 +66,24 @@ export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> &
   const questionJobs = new Map<string, Promise<void>>();
   const questionViews = new WeakMap<PendingQuestion, string>();
   const usageAbort = new AbortController();
-  const shutdownSignal = (signal?: AbortSignal) => signal ? AbortSignal.any([usageAbort.signal, signal]) : usageAbort.signal;
-  const telegramRetry: typeof retry = (action, delay, signal) => retry(action, delay, shutdownSignal(signal));
-  const sendFormatted: typeof formatted = (text, action, delay, signal) => formatted(text, action, delay, shutdownSignal(signal));
-  // Cover Context helpers and administrative APIs too.
-  bot.api.config.use((prev, method, payload, signal) => {
-    const combined = shutdownSignal(signal as AbortSignal | undefined);
+  const withShutdownSignal = async <T>(input: AbortSignalLike | undefined, action: (signal: AbortSignal) => Promise<T>): Promise<T> => {
+    const { signal, cleanup } = bridgeAbortSignal(usageAbort.signal, input);
+    try { return await action(signal); } finally { cleanup(); }
+  };
+  const telegramRetry: typeof retry = (action, delay, signal) => withShutdownSignal(signal, combined => retry(action, delay, combined));
+  const sendFormatted: typeof formatted = (text, action, delay, signal) => withShutdownSignal(signal, combined => formatted(text, action, delay, combined));
+  // Cover Context helpers and administrative APIs too, including grammY's polyfill polling signals.
+  bot.api.config.use((prev, method, payload, signal) => withShutdownSignal(signal, combined => {
     checkAbort(combined);
     return abortable(prev(method, payload, combined as unknown as typeof signal), combined);
-  });
+  }));
   let usageJob: Promise<UsageResult> | undefined;
   const deliveries = new Set<Promise<unknown>>();
   const outputJobs = new Map<string, Promise<unknown>>();
   const outputQueueDepth = new Map<string, number>();
   let pendingOutputCount = 0;
-  const ordered = <T>(chatKey: string, action: () => Promise<T>, options: { signal?: AbortSignal; priority?: "best-effort" | "normal" } = {}): Promise<T> => {
-    const signal = shutdownSignal(options.signal), depth = outputQueueDepth.get(chatKey) ?? 0;
+  const ordered = <T>(chatKey: string, action: () => Promise<T>, options: { signal?: AbortSignal; priority?: "best-effort" | "normal" } = {}): Promise<T> => withShutdownSignal(options.signal, signal => {
+    const depth = outputQueueDepth.get(chatKey) ?? 0;
     if (signal.aborted) return Promise.reject(new DOMException("Stopped", "AbortError"));
     if (depth >= MAX_OUTPUT_QUEUE_PER_CHAT || pendingOutputCount >= MAX_PENDING_DELIVERIES) {
       if (options.priority === "best-effort") return Promise.resolve(undefined as T);
@@ -101,7 +103,7 @@ export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> &
       if (outputJobs.get(chatKey) === job) outputJobs.delete(chatKey);
     }).catch(() => {});
     return abortable(job, signal);
-  };
+  });
   // Admission must happen before creating work, not after starting a promise.
   const deliver = (action: () => Promise<unknown>, priority: "best-effort" | "normal" = "normal") => {
     if (usageAbort.signal.aborted) return;
@@ -111,34 +113,31 @@ export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> &
     deliveries.add(job);
     void job.catch(deliveryError).finally(() => deliveries.delete(job));
   };
-  const sendText = (chatKey: string, text: string, options: { parse_mode?: "HTML"; reply_markup?: InlineKeyboard } = {}, signal?: AbortSignal) => {
-    signal = shutdownSignal(signal); checkAbort(signal); assertTopicOpen(chatKey);
+  const sendText = (chatKey: string, text: string, options: { parse_mode?: "HTML"; reply_markup?: InlineKeyboard } = {}, signal?: AbortSignal) => withShutdownSignal(signal, signal => {
+    checkAbort(signal); assertTopicOpen(chatKey);
     const { chatId, threadId } = parseChatKey(chatKey);
     return abortable(bot.api.sendMessage(chatId, text, { ...threadOption(threadId), ...options },
       signal as unknown as Parameters<typeof bot.api.sendMessage>[3]), signal);
-  };
-  const typing = (chatKey: string, extraSignal?: AbortSignal) => ordered(chatKey, async () => {
-    const signal = shutdownSignal(extraSignal);
+  });
+  const typing = (chatKey: string, extraSignal?: AbortSignal) => ordered(chatKey, () => withShutdownSignal(extraSignal, async signal => {
     const { chatId, threadId } = parseChatKey(chatKey);
     await abortable(bot.api.sendChatAction(chatId, "typing", threadOption(threadId),
       signal as unknown as Parameters<typeof bot.api.sendChatAction>[3]), signal);
-  }, { signal: extraSignal, priority: "best-effort" });
+  }), { signal: extraSignal, priority: "best-effort" });
   const editText = (chatKey: string, messageId: number, text: string,
-    options: Parameters<typeof bot.api.editMessageText>[3], extraSignal?: AbortSignal) => {
-    const signal = shutdownSignal(extraSignal); checkAbort(signal); assertTopicOpen(chatKey);
+    options: Parameters<typeof bot.api.editMessageText>[3], extraSignal?: AbortSignal) => withShutdownSignal(extraSignal, signal => {
+    checkAbort(signal); assertTopicOpen(chatKey);
     return abortable(bot.api.editMessageText(parseChatKey(chatKey).chatId, messageId, text, options,
       signal as unknown as Parameters<typeof bot.api.editMessageText>[4]), signal);
-  };
-  const send = (chatKey: string, text: string, keyboard?: InlineKeyboard, extraSignal?: AbortSignal) => {
-    const signal = shutdownSignal(extraSignal);
-    return telegramRetry(() => sendText(chatKey, text, { reply_markup: keyboard }, signal), undefined, signal);
-  };
+  });
+  const send = (chatKey: string, text: string, keyboard?: InlineKeyboard, extraSignal?: AbortSignal) => withShutdownSignal(extraSignal, signal =>
+    telegramRetry(() => sendText(chatKey, text, { reply_markup: keyboard }, signal), undefined, signal));
   const outboundReasons = {
     invalidPath: "outboundInvalidPath", notFound: "outboundNotFound", notFile: "outboundNotFile",
     notAllowed: "outboundNotAllowed", blocked: "outboundBlocked", empty: "outboundEmpty", tooLarge: "outboundTooLarge",
   } as const satisfies Record<OutboundFileErrorCode, MessageKey>;
-  const sendFiles = async (chatKey: string, requests: OutboundFileRequest[], truncated: number, baseCwd?: string, strictTopic = false, signal?: AbortSignal) => {
-    signal = shutdownSignal(signal); checkAbort(signal);
+  const sendFiles = (chatKey: string, requests: OutboundFileRequest[], truncated: number, baseCwd?: string, strictTopic = false, signal?: AbortSignal) => withShutdownSignal(signal, async signal => {
+    checkAbort(signal);
     if (deletedTopics.has(chatKey)) return;
     baseCwd ??= manager.outboundBaseCwd(chatKey);
     // Check each API attempt, including retries/fallbacks after an in-flight upload.
@@ -174,11 +173,10 @@ export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> &
     }
     checkAbort(signal);
     if (truncated > 0 && !deletedTopics.has(chatKey)) await send(chatKey, tr(chatKey, "outboundTruncated", { count: truncated }), undefined, signal);
-  };
+  });
   const cronSafe = (value: string) => redact(redactHistory(value)).replace(/(^|[\s"'(\[=:])(?:~\/|\/|[A-Za-z]:\\)[^\s"'<>)\]]+/g, "$1[path hidden]")
     .replace(/[\p{Cc}\p{Cf}]/gu, ch => ch === "\n" || ch === "\t" ? ch : "");
-  const deliverScheduledResult: CronDelivery = async (job, result, context) => {
-    const signal = AbortSignal.any([context.signal, usageAbort.signal]);
+  const deliverScheduledResult: CronDelivery = (job, result, context) => withShutdownSignal(context.signal, async signal => {
     if (signal.aborted) return "cancelled";
     const chatKey = encodeChatKey(job.chatId, job.threadId), name = cronSafe(job.name);
     if (deletedTopics.has(chatKey)) { log("topic_not_found"); return "topic_not_found"; }
@@ -214,7 +212,7 @@ export function createTelegramBot(config: Pick<Config, "token" | "allowedIds"> &
       }
       log("telegram_error"); return "error";
     }
-  };
+  });
   const updateApproval = async (approval: PendingApproval) => {
     if (deletedTopics.has(approval.chatId) || !approval.messageId) return;
     await telegramRetry(() => {

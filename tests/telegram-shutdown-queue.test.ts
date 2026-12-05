@@ -1,8 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { getEventListeners } from "node:events";
 import { writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { MAX_OUTPUT_QUEUE_PER_CHAT, MAX_PENDING_DELIVERIES } from "../src/telegram/bot.js";
+import { bridgeAbortSignal, type AbortSignalLike } from "../src/telegram/formatter.js";
 import { ProgressRenderer } from "../src/telegram/progress-renderer.js";
 import { TurnTracker } from "../src/bridge/turn-tracker.js";
 import { mockTelegram } from "./telegram-helpers.js";
@@ -118,3 +120,117 @@ test("renderer-local disposal aborts the same combined signal passed to its edit
   await Promise.resolve(); assert.ok(signal);
   await renderer.dispose(); assert.equal(signal.aborted, true); assert.equal(parent.signal.aborted, false);
 });
+
+// A structurally compatible cross-realm/polyfill signal, deliberately not a native instance.
+class ForeignSignal implements AbortSignalLike {
+  aborted = false;
+  listeners = new Set<() => void>();
+  addEventListener(_type: "abort", listener: () => void) { this.listeners.add(listener); }
+  removeEventListener(_type: "abort", listener: () => void) { this.listeners.delete(listener); }
+  abort() { this.aborted = true; for (const listener of [...this.listeners]) listener(); }
+}
+test("signal bridge supports native and foreign signals and cleans both sides on every exit", () => {
+  const shutdown = new AbortController();
+  assert.equal(bridgeAbortSignal(shutdown.signal).signal, shutdown.signal);
+  const native = new AbortController(), combined = bridgeAbortSignal(shutdown.signal, native.signal);
+  native.abort(); assert.equal(combined.signal.aborted, true); combined.cleanup();
+  for (const ending of ["cleanup", "input", "shutdown", "input-before", "shutdown-before"] as const) {
+    const parent = new AbortController(), foreign = new ForeignSignal();
+    if (ending === "input-before") foreign.abort();
+    if (ending === "shutdown-before") parent.abort();
+    const bridge = bridgeAbortSignal(parent.signal, foreign);
+    assert.ok(bridge.signal instanceof AbortSignal);
+    if (ending.endsWith("-before")) assert.equal(bridge.signal.aborted, true);
+    else {
+      assert.equal(foreign.listeners.size, 1);
+      assert.equal(getEventListeners(parent.signal, "abort").length, 1);
+    }
+    if (ending === "input") foreign.abort();
+    if (ending === "shutdown") parent.abort();
+    if (ending !== "cleanup") assert.equal(bridge.signal.aborted, true);
+    bridge.cleanup(); bridge.cleanup();
+    assert.equal(foreign.listeners.size, 0);
+    assert.equal(getEventListeners(parent.signal, "abort").length, 0);
+  }
+});
+test("API signal bridge finally cleans polyfill listeners on success, rejection and synchronous throw", async t => {
+  const h = mockTelegram(t), transformer = h.ui.bot.api.config.installedTransformers()[0]!;
+  for (const ending of ["success", "reject", "throw", "abort", "pre-abort"] as const) {
+    const foreign = new ForeignSignal();
+    if (ending === "pre-abort") foreign.abort();
+    let native: AbortSignal | undefined;
+    const operation = transformer(((_prevMethod, _payload, signal) => {
+      native = signal as unknown as AbortSignal;
+      assert.ok(native instanceof AbortSignal);
+      if (ending === "throw") throw new Error("offline sync");
+      if (ending === "reject") return Promise.reject(new Error("offline async"));
+      if (ending === "abort") return new Promise(() => {});
+      return Promise.resolve({ ok: true, result: true });
+    }) as Parameters<typeof transformer>[0], "deleteWebhook", {}, foreign as unknown as Parameters<typeof transformer>[3]);
+    if (ending === "abort") foreign.abort();
+    if (ending === "success") await operation;
+    else await assert.rejects(operation, ending.includes("abort") ? { name: "AbortError" } : /offline/);
+    assert.equal(foreign.listeners.size, 0, ending);
+    if (native) assert.equal(getEventListeners(native, "abort").length, 0, ending);
+  }
+});
+for (const stop of ["bot.stop", "shutdown"] as const)
+  test("real grammY bot.start accepts polyfill polling signals and cleans them after " + stop, { timeout: 3000 }, async t => {
+    let pollingSignal: AbortSignal | undefined, shutdownSignal: AbortSignal | undefined;
+    const h = mockTelegram(t, {}, "normal", { api: (method, payload, signal) => {
+      assert.ok(signal instanceof AbortSignal, method + " must receive a native bridged signal");
+      if (method === "getMe") shutdownSignal = signal;
+      if (method === "getUpdates") {
+        if (payload.limit === 1) return []; // bot.stop's final offset acknowledgement.
+        pollingSignal = signal;
+        return new Promise(() => {}); // Offline, deliberately non-cooperative long polling.
+      }
+    } });
+    h.ui.bot["me"] = undefined; // Exercise real start-time getMe as well as deleteWebhook.
+    const transformer = h.ui.bot.api.config.installedTransformers()[0]!;
+    const tracked = new Map<AbortSignalLike, Set<() => void>>();
+    // mockTelegram installs a terminal mock ABOVE production's transformer. Reapply that exact
+    // production transformer above the mock so this test cannot bypass the regression.
+    h.ui.bot.api.config.use((prev, method, payload, signal) => {
+      if (signal) {
+        assert.equal(signal instanceof AbortSignal, false, method + " uses grammY's actual polyfill");
+        if (!tracked.has(signal)) {
+          const listeners = new Set<() => void>();
+          tracked.set(signal, listeners);
+          const add = signal.addEventListener.bind(signal), remove = signal.removeEventListener.bind(signal);
+          t.mock.method(signal, "addEventListener", ((type: "abort", listener: () => void) => {
+            listeners.add(listener); add(type, listener);
+          }) as typeof signal.addEventListener);
+          t.mock.method(signal, "removeEventListener", ((type: "abort", listener: () => void) => {
+            listeners.delete(listener); remove(type, listener);
+          }) as typeof signal.removeEventListener);
+        }
+      }
+      return transformer(prev, method, payload, signal);
+    });
+    const started = h.ui.bot.start({ onStart: () => {
+      assert.ok(h.calls.some(c => c.method === "getMe"));
+      assert.ok(h.calls.some(c => c.method === "deleteWebhook"));
+      assert.ok([...tracked.values()].every(listeners => listeners.size === 0));
+    } });
+    void started.catch(() => {}); // Observe failures immediately; assertions still await the real result.
+    t.after(async () => { h.ui.abortPendingOperations(); await h.ui.bot.stop().catch(() => {}); await started.catch(() => {}); });
+    await until(() => pollingSignal);
+    assert.equal(tracked.size, 1);
+    assert.equal([...tracked.values()][0]!.size, 1);
+    assert.ok(shutdownSignal);
+    const stopping = stop === "bot.stop" ? h.ui.bot.stop() : (() => {
+      h.ui.abortPendingOperations();
+      assert.equal(pollingSignal!.aborted, true); // Global stop propagates before bot.stop touches the polyfill.
+      return h.ui.bot.stop();
+    })();
+    // Global shutdown intentionally cancels the final offset API too; it must be AbortError, not TypeError.
+    if (stop === "shutdown") await assert.rejects(stopping, { name: "AbortError" }); else await stopping;
+    await started;
+    assert.equal(h.ui.bot.isRunning(), false); assert.equal(pollingSignal!.aborted, true);
+    assert.ok([...tracked.values()].every(listeners => listeners.size === 0));
+    assert.equal(getEventListeners(shutdownSignal, "abort").length, 0);
+    assert.equal(getEventListeners(pollingSignal!, "abort").length, 0);
+    const count = h.calls.length; h.ui.abortPendingOperations(); await h.ui.dispose(50);
+    await sleep(10); assert.equal(h.calls.length, count);
+  });

@@ -80,6 +80,31 @@ export function telegramError(error: unknown): TelegramErrorShape {
   const value = error as TelegramErrorShape & { error?: TelegramErrorShape };
   return value.error ?? value;
 }
+// grammY uses abort-controller signals, which native AbortSignal.any rejects.
+export interface AbortSignalLike {
+  readonly aborted: boolean;
+  addEventListener(type: "abort", listener: () => void): void;
+  removeEventListener(type: "abort", listener: () => void): void;
+}
+export function bridgeAbortSignal(shutdown: AbortSignal, input?: AbortSignalLike): { signal: AbortSignal; cleanup: () => void } {
+  if (!input) return { signal: shutdown, cleanup: () => {} };
+  if (input instanceof AbortSignal) return { signal: AbortSignal.any([shutdown, input]), cleanup: () => {} };
+  const controller = new AbortController();
+  const cleanup = () => {
+    shutdown.removeEventListener("abort", abort);
+    input.removeEventListener("abort", abort);
+  };
+  const abort = () => { cleanup(); controller.abort(); };
+  if (shutdown.aborted || input.aborted) controller.abort();
+  else {
+    try {
+      shutdown.addEventListener("abort", abort);
+      input.addEventListener("abort", abort);
+      if (shutdown.aborted || input.aborted) abort();
+    } catch (error) { cleanup(); throw error; }
+  }
+  return { signal: controller.signal, cleanup };
+}
 export function abortError(): Error { const error = new Error("operation_aborted"); error.name = "AbortError"; return error; }
 export function checkAbort(signal?: AbortSignal): void { if (signal?.aborted) throw abortError(); }
 // Also bounds callers/mocks that do not implement transport cancellation. Always observes late rejection.
